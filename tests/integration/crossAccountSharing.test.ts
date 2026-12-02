@@ -9,6 +9,10 @@ import {
   exportKeyToJwk,
   wrapKeyForRecipient,
   unwrapKeyAsRecipient,
+  deriveMasterKek,
+  wrapPrivateJwkWithKek,
+  wrapOwnerKeyWithKek,
+  unwrapOwnerKeyWithKek,
 } from '../../src/core/crypto/sharingKeyUtils';
 import { computeSha256 } from '../../src/core/hashing/sha256';
 
@@ -54,15 +58,17 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(sessionId, userId, tokenHash, csrfToken, now + 86400000, now, now);
 
-    // Generate real ECDH P-256 sharing keypair
+    // Generate real ECDH P-256 sharing keypair and wrap private key with client KEK
     const keypair = await generateSharingKeyPair();
     const publicJwk = await exportKeyToJwk(keypair.publicKey);
     const privateJwk = await exportKeyToJwk(keypair.privateKey);
+    const kek = await deriveMasterKek('TestPassword123!', userId);
+    const encryptedPrivateKey = await wrapPrivateJwkWithKek(privateJwk, kek, userId);
 
     db.prepare(`
       INSERT INTO user_keypairs (user_id, public_key_jwk, encrypted_private_key, key_version, created_at)
       VALUES (?, ?, ?, 1, ?)
-    `).run(userId, JSON.stringify(publicJwk), JSON.stringify(privateJwk), now);
+    `).run(userId, JSON.stringify(publicJwk), encryptedPrivateKey, now);
 
     return {
       userId,
@@ -73,6 +79,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
       keypair,
       publicJwk,
       privateJwk,
+      kek,
     };
   }
 
@@ -113,6 +120,8 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
     const rawKeyBytes = new Uint8Array(rawKeyBuffer);
     const rawKeyHex = Buffer.from(rawKeyBytes).toString('hex');
 
+    const wrappedKeyOwner = await wrapOwnerKeyWithKek(rawKeyHex, bob.kek, bob.userId);
+
     const uploadRes = await fetch(`${baseUrl}/api/documents`, {
       method: 'POST',
       headers: {
@@ -128,7 +137,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
         formatVersion: 1,
         fileCount: 1,
         sha256Ciphertext: sha,
-        wrappedKeyOwner: rawKeyHex,
+        wrappedKeyOwner,
       }),
     });
     expect(uploadRes.status).toBe(201);
@@ -318,5 +327,131 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
     expect(shareRes.status).toBe(400);
     const errData = await shareRes.json();
     expect(errData.error).toContain('Cannot share a document with yourself');
+  });
+
+  it('enforces strict KEK envelope validation and upgrades legacy wrapped_key_owner via PATCH', async () => {
+    const owner = await createTestAccount('owner_kek');
+    const attacker = await createTestAccount('attacker_kek');
+
+    // 1. POST /api/sharing/keypair rejects plaintext JWK and arbitrary non-envelope strings
+    const badKeypairRes = await fetch(`${baseUrl}/api/sharing/keypair`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SecureBox-CSRF': owner.csrfToken,
+        Cookie: owner.cookie,
+      },
+      body: JSON.stringify({
+        publicKeyJwk: owner.publicJwk,
+        encryptedPrivateKey: JSON.stringify(owner.privateJwk),
+      }),
+    });
+    expect(badKeypairRes.status).toBe(400);
+
+    const arbitraryKeypairRes = await fetch(`${baseUrl}/api/sharing/keypair`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SecureBox-CSRF': owner.csrfToken,
+        Cookie: owner.cookie,
+      },
+      body: JSON.stringify({
+        publicKeyJwk: owner.publicJwk,
+        encryptedPrivateKey: 'not-an-envelope',
+      }),
+    });
+    expect(arbitraryKeypairRes.status).toBe(400);
+
+    // 2. POST /api/documents rejects raw hex and arbitrary non-envelope strings
+    const badDocRes = await fetch(`${baseUrl}/api/documents`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SecureBox-CSRF': owner.csrfToken,
+        Cookie: owner.cookie,
+      },
+      body: JSON.stringify({
+        name: 'bad_doc',
+        ciphertextBase64: Buffer.from('ciphertext').toString('base64'),
+        plaintextSize: 10,
+        mimeType: 'text/plain',
+        formatVersion: 1,
+        fileCount: 1,
+        sha256Ciphertext: '0'.repeat(64),
+        wrappedKeyOwner: 'a'.repeat(64),
+      }),
+    });
+    expect(badDocRes.status).toBe(400);
+
+    const malformedEnvRes = await fetch(`${baseUrl}/api/documents`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SecureBox-CSRF': owner.csrfToken,
+        Cookie: owner.cookie,
+      },
+      body: JSON.stringify({
+        name: 'bad_doc_2',
+        ciphertextBase64: Buffer.from('ciphertext').toString('base64'),
+        plaintextSize: 10,
+        mimeType: 'text/plain',
+        formatVersion: 1,
+        fileCount: 1,
+        sha256Ciphertext: '0'.repeat(64),
+        wrappedKeyOwner: JSON.stringify({ v: 1, alg: 'AES-256-GCM', iv: 'short', ct: 'short' }),
+      }),
+    });
+    expect(malformedEnvRes.status).toBe(400);
+
+    // 3. Seed a legacy document row with raw 64-hex key and upgrade via PATCH /api/documents/:id/wrapped-key
+    const db = getDatabase();
+    const legacyDocId = `legacy_${Date.now()}`;
+    const rawLegacyKey = '4f9a12c8b73e65d0a1b2c3d4e5f678904f9a12c8b73e65d0a1b2c3d4e5f67890';
+    db.prepare(`
+      INSERT INTO documents (id, owner_id, name, ciphertext_size, plaintext_size, mime_type, format_version, file_count, storage_path, sha256_ciphertext, wrapped_key_owner, created_at, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run(legacyDocId, owner.userId, 'legacy_doc', 100, 50, 'text/plain', 1, 1, 'dummy_path', '0'.repeat(64), rawLegacyKey, Date.now(), Date.now());
+
+    // Attacker cannot overwrite owner's wrapped key
+    const wrappedByOwner = await wrapOwnerKeyWithKek(rawLegacyKey, owner.kek, owner.userId);
+    const attackerPatchRes = await fetch(`${baseUrl}/api/documents/${legacyDocId}/wrapped-key`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SecureBox-CSRF': attacker.csrfToken,
+        Cookie: attacker.cookie,
+      },
+      body: JSON.stringify({ wrappedKeyOwner: wrappedByOwner }),
+    });
+    expect(attackerPatchRes.status).toBe(404);
+
+    // Rejects invalid/raw key on PATCH
+    const badPatchRes = await fetch(`${baseUrl}/api/documents/${legacyDocId}/wrapped-key`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SecureBox-CSRF': owner.csrfToken,
+        Cookie: owner.cookie,
+      },
+      body: JSON.stringify({ wrappedKeyOwner: rawLegacyKey }),
+    });
+    expect(badPatchRes.status).toBe(400);
+
+    // Owner successfully upgrades legacy key to KEK-wrapped envelope
+    const patchRes = await fetch(`${baseUrl}/api/documents/${legacyDocId}/wrapped-key`, {
+      method: 'PATCH',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-SecureBox-CSRF': owner.csrfToken,
+        Cookie: owner.cookie,
+      },
+      body: JSON.stringify({ wrappedKeyOwner: wrappedByOwner }),
+    });
+    expect(patchRes.status).toBe(200);
+
+    const updatedRow = db.prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(legacyDocId) as { wrapped_key_owner: string };
+    expect(updatedRow.wrapped_key_owner).toBe(wrappedByOwner);
+    const unwrappedHex = await unwrapOwnerKeyWithKek(updatedRow.wrapped_key_owner, owner.kek, owner.userId);
+    expect(unwrappedHex).toBe(rawLegacyKey);
   });
 });

@@ -2,7 +2,7 @@ import { Router, Response } from 'express';
 import fs from 'fs';
 import path from 'path';
 import { getDatabase } from '../db';
-import { generateUuid } from '../crypto';
+import { generateUuid, isValidKekEnvelopePayload } from '../crypto';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware';
 
 export const documentsRouter = Router();
@@ -79,8 +79,8 @@ documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, 
     res.status(400).json({ error: 'Encrypted ciphertext payload required.' });
     return;
   }
-  if (!wrappedKeyOwner || typeof wrappedKeyOwner !== 'string') {
-    res.status(400).json({ error: 'Wrapped vault key required.' });
+  if (!isValidKekEnvelopePayload(wrappedKeyOwner)) {
+    res.status(400).json({ error: 'Document key must be wrapped in a valid client-side KEK envelope.' });
     return;
   }
 
@@ -188,6 +188,34 @@ documentsRouter.get('/:id/download', requireAuth, (req: AuthenticatedRequest, re
   res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(doc.name)}.sbox"`);
   const stream = fs.createReadStream(doc.storage_path);
   stream.pipe(res);
+});
+
+/**
+ * PATCH /api/documents/:id/wrapped-key
+ * Upgrades a legacy document's wrapped_key_owner to a client-side KEK-wrapped envelope.
+ */
+documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+  const userId = req.user!.id;
+  const docId = req.params.id;
+  const { wrappedKeyOwner } = req.body;
+
+  if (!isValidKekEnvelopePayload(wrappedKeyOwner)) {
+    res.status(400).json({ error: 'Document key must be wrapped in a valid client-side KEK envelope.' });
+    return;
+  }
+
+  const db = getDatabase();
+  const result = db.prepare(`
+    UPDATE documents SET wrapped_key_owner = ?, updated_at = ?
+    WHERE id = ? AND owner_id = ?
+  `).run(wrappedKeyOwner, Date.now(), docId, userId);
+
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Document not found or access denied.' });
+    return;
+  }
+
+  res.json({ message: 'Document key upgraded to zero-knowledge envelope.' });
 });
 
 /**

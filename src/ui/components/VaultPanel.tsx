@@ -19,7 +19,11 @@ import { formatFileSize } from '../components/common/FileDropzone';
 import { Banner } from '../components/common/Banner';
 import { ShareModal } from './ShareModal';
 import { useAuth } from '../context/AuthContext';
-import { unwrapKeyAsRecipient } from '../../core/crypto/sharingKeyUtils';
+import {
+  unwrapKeyAsRecipient,
+  wrapOwnerKeyWithKek,
+  isKekEnvelope,
+} from '../../core/crypto/sharingKeyUtils';
 import { bytesToHex, parseKeyFromInput } from '../../core/crypto/keyUtils';
 import { decryptAnyDocument } from '../../core/crypto/service';
 
@@ -66,7 +70,24 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const [decryptingShareId, setDecryptingShareId] = useState<string | null>(null);
   const [revokingShareId, setRevokingShareId] = useState<string | null>(null);
 
-  const { user, sharingPrivateKey, sessionEpoch, ensureSharingKeypair } = useAuth();
+  const { user, sharingPrivateKey, masterKek, sessionEpoch, ensureSharingKeypair, isVaultUnlocked, unlockVault } = useAuth();
+  const [vaultPassword, setVaultPassword] = useState<string>('');
+  const [unlocking, setUnlocking] = useState<boolean>(false);
+
+  const handleUnlockVault = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!vaultPassword) return;
+    setUnlocking(true);
+    setError(null);
+    try {
+      await unlockVault(vaultPassword);
+      setVaultPassword('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to unlock vault keys.');
+    } finally {
+      setUnlocking(false);
+    }
+  };
 
   const loadData = async () => {
     if (!user) {
@@ -90,6 +111,21 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       setQuotaBytes(docsRes.quotaBytes);
       setSharedWithMe(sharedWithRes.shares);
       setSharedByMe(sharedByRes.shares);
+
+      // Migrate any legacy unencrypted owner document keys when vault KEK is unlocked
+      if (masterKek && docsRes.documents.length > 0) {
+        for (const doc of docsRes.documents) {
+          if (doc.wrapped_key_owner && !isKekEnvelope(doc.wrapped_key_owner)) {
+            try {
+              const wrapped = await wrapOwnerKeyWithKek(doc.wrapped_key_owner, masterKek, user.id);
+              await api.updateDocumentWrappedKey(doc.id, wrapped);
+              doc.wrapped_key_owner = wrapped;
+            } catch {
+              // Non-fatal; will retry on next unlocked load
+            }
+          }
+        }
+      }
     } catch (err) {
       if (err instanceof Error && err.message === 'Request cancelled') {
         return;
@@ -332,6 +368,43 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       </div>
 
       {error && <Banner variant="error" title="Vault Notice">{error}</Banner>}
+
+      {user && !isVaultUnlocked && (
+        <form
+          onSubmit={handleUnlockVault}
+          style={{
+            display: 'flex',
+            alignItems: 'center',
+            justifyContent: 'space-between',
+            flexWrap: 'wrap',
+            gap: '12px',
+            padding: '12px 16px',
+            marginBottom: '16px',
+            background: 'rgba(254, 243, 199, 0.7)',
+            borderRadius: 'var(--sb-radius-sm)',
+            border: '1px solid #f59e0b',
+            fontSize: '0.85rem',
+          }}
+        >
+          <span>
+            <strong>Vault Keys Locked:</strong> Enter your account password to unlock your zero-knowledge private keys for this session.
+          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+            <input
+              type="password"
+              value={vaultPassword}
+              onChange={(e) => setVaultPassword(e.target.value)}
+              placeholder="Account password"
+              className="input"
+              style={{ padding: '6px 10px', minWidth: '180px' }}
+              disabled={unlocking}
+            />
+            <button type="submit" className="btn btn-primary btn-sm" disabled={unlocking || !vaultPassword}>
+              {unlocking ? 'Unlocking...' : 'Unlock Vault'}
+            </button>
+          </div>
+        </form>
+      )}
 
       {collaboratorFilter && (
         <div

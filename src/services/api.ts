@@ -210,6 +210,13 @@ export class ApiService {
     return this.request(`/api/documents/${docId}`, { method: 'DELETE' });
   }
 
+  async updateDocumentWrappedKey(docId: string, wrappedKeyOwner: string): Promise<{ message: string }> {
+    return this.request(`/api/documents/${docId}/wrapped-key`, {
+      method: 'PATCH',
+      body: JSON.stringify({ wrappedKeyOwner }),
+    });
+  }
+
   // Sharing endpoints
   async getRecipientPublicKey(username: string): Promise<{ userId: string; username: string; publicKeyJwk: JsonWebKey }> {
     return this.request(`/api/sharing/public-key/${encodeURIComponent(username)}`);

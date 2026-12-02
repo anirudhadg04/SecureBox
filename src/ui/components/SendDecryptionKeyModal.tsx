@@ -2,9 +2,10 @@ import React, { useState } from 'react';
 import { Send, UserCheck, X, Users } from 'lucide-react';
 import { api } from '../../services/api';
 import { Banner } from '../components/common/Banner';
-import { wrapKeyForRecipient } from '../../core/crypto/sharingKeyUtils';
+import { wrapKeyForRecipient, wrapOwnerKeyWithKek } from '../../core/crypto/sharingKeyUtils';
 import { parseKeyFromInput } from '../../core/crypto/keyUtils';
 import { computeSha256 } from '../../core/hashing/sha256';
+import { useAuth } from '../context/AuthContext';
 
 interface SendDecryptionKeyModalProps {
   documentName: string;
@@ -38,6 +39,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
     publicKeyJwk: JsonWebKey;
   } | null>(null);
 
+  const { user, masterKek } = useAuth();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<boolean>(false);
@@ -74,6 +76,9 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
         if (!encryptedSboxBytes) {
           throw new Error('Encrypted document data not found in memory. Please save document to vault first.');
         }
+        if (!user || !masterKek) {
+          throw new Error('Your vault keys are locked. Please unlock your vault with your password in My Vault first.');
+        }
 
         let binary = '';
         for (let i = 0; i < encryptedSboxBytes.length; i++) {
@@ -81,6 +86,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
         }
         const b64 = btoa(binary);
         const sha = await computeSha256(encryptedSboxBytes);
+        const wrappedKeyOwner = await wrapOwnerKeyWithKek(keyHex.trim(), masterKek, user.id);
 
         const uploadRes = await api.uploadDocument({
           name: documentName,
@@ -90,7 +96,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
           formatVersion: formatVersion || 1,
           fileCount: fileCount || 1,
           sha256Ciphertext: sha,
-          wrappedKeyOwner: keyHex.trim(),
+          wrappedKeyOwner,
         });
 
         activeDocId = uploadRes.id;

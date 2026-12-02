@@ -4,6 +4,10 @@ import {
   generateSharingKeyPair,
   exportKeyToJwk,
   importPrivateJwk,
+  deriveMasterKek,
+  wrapPrivateJwkWithKek,
+  unwrapPrivateJwkWithKek,
+  isKekEnvelope,
 } from '../../core/crypto/sharingKeyUtils';
 
 export type AuthState = 'loading' | 'authenticated' | 'unauthenticated';
@@ -27,6 +31,9 @@ interface AuthContextType {
   logout: () => Promise<LogoutResult>;
   teardownSession: (notice?: string | null) => void;
   sharingPrivateKey: CryptoKey | null;
+  masterKek: CryptoKey | null;
+  isVaultUnlocked: boolean;
+  unlockVault: (password: string) => Promise<void>;
   ensureSharingKeypair: () => Promise<CryptoKey | null>;
 }
 
@@ -39,9 +46,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [sessionEpoch, setSessionEpoch] = useState<number>(0);
   const [logoutNotice, setLogoutNotice] = useState<string | null>(null);
   const [sharingPrivateKey, setSharingPrivateKey] = useState<CryptoKey | null>(null);
+  const [masterKek, setMasterKek] = useState<CryptoKey | null>(null);
 
   const userRef = React.useRef<User | null>(null);
   userRef.current = user;
+
+  const masterKekRef = React.useRef<CryptoKey | null>(null);
+  masterKekRef.current = masterKek;
 
   const authOpIdRef = React.useRef<number>(0);
 
@@ -49,6 +60,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(null);
     setAuthState('unauthenticated');
     setSharingPrivateKey(null);
+    setMasterKek(null);
     setSessionEpoch((prev) => prev + 1);
     api.setCsrfToken(null);
     api.cancelPendingRequests();
@@ -57,24 +69,44 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const ensureSharingKeypair = async (): Promise<CryptoKey | null> => {
+  const ensureSharingKeypair = async (
+    explicitKek?: CryptoKey,
+    explicitUserId?: string
+  ): Promise<CryptoKey | null> => {
+    const kek = explicitKek ?? masterKekRef.current;
+    const uid = explicitUserId ?? userRef.current?.id;
+    if (!kek || !uid) {
+      return null;
+    }
+
     try {
       const existing = await api.getMyKeypair();
       if (existing) {
-        // Load existing private key
-        const privateJwk = JSON.parse(existing.encryptedPrivateKey) as JsonWebKey;
+        let privateJwk: JsonWebKey;
+        if (isKekEnvelope(existing.encryptedPrivateKey)) {
+          privateJwk = await unwrapPrivateJwkWithKek(existing.encryptedPrivateKey, kek, uid);
+        } else {
+          // Migrate legacy unencrypted JWK to KEK-wrapped envelope
+          privateJwk = JSON.parse(existing.encryptedPrivateKey) as JsonWebKey;
+          const wrapped = await wrapPrivateJwkWithKek(privateJwk, kek, uid);
+          await api.saveSharingKeypair({
+            publicKeyJwk: existing.publicKeyJwk,
+            encryptedPrivateKey: wrapped,
+          });
+        }
         const privKey = await importPrivateJwk(privateJwk);
         setSharingPrivateKey(privKey);
         return privKey;
       } else {
-        // Generate new keypair
+        // Generate new keypair and encrypt private key client-side before upload
         const pair = await generateSharingKeyPair();
         const publicJwk = await exportKeyToJwk(pair.publicKey);
         const privateJwk = await exportKeyToJwk(pair.privateKey);
+        const encryptedPrivateKey = await wrapPrivateJwkWithKek(privateJwk, kek, uid);
 
         await api.saveSharingKeypair({
           publicKeyJwk: publicJwk,
-          encryptedPrivateKey: JSON.stringify(privateJwk),
+          encryptedPrivateKey,
         });
 
         setSharingPrivateKey(pair.privateKey);
@@ -83,6 +115,19 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch {
       return null;
     }
+  };
+
+  const unlockVault = async (password: string): Promise<void> => {
+    const currentUser = userRef.current;
+    if (!currentUser) {
+      throw new Error('You must be signed in to unlock your vault.');
+    }
+    const kek = await deriveMasterKek(password, currentUser.id);
+    const privKey = await ensureSharingKeypair(kek, currentUser.id);
+    if (!privKey) {
+      throw new Error('Incorrect password — could not unlock your vault keys.');
+    }
+    setMasterKek(kek);
   };
 
   useEffect(() => {
@@ -101,7 +146,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         if (currentUser) {
           setUser(currentUser);
           setAuthState('authenticated');
-          await ensureSharingKeypair();
+          // On cookie-restored reload, masterKek stays null until the user unlocks their vault
         } else {
           setUser(null);
           setAuthState('unauthenticated');
@@ -129,7 +174,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(res.user);
     setAuthState('authenticated');
     setSessionEpoch((prev) => prev + 1);
-    await ensureSharingKeypair();
+    const kek = await deriveMasterKek(password, res.user.id);
+    setMasterKek(kek);
+    await ensureSharingKeypair(kek, res.user.id);
   };
 
   const register = async (username: string, email: string, password: string) => {
@@ -145,7 +192,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setUser(res.user);
     setAuthState('authenticated');
     setSessionEpoch((prev) => prev + 1);
-    await ensureSharingKeypair();
+    const kek = await deriveMasterKek(password, res.user.id);
+    setMasterKek(kek);
+    await ensureSharingKeypair(kek, res.user.id);
   };
 
   const logout = async (): Promise<LogoutResult> => {
@@ -195,7 +244,10 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         logout,
         teardownSession,
         sharingPrivateKey,
-        ensureSharingKeypair,
+        masterKek,
+        isVaultUnlocked: Boolean(masterKek),
+        unlockVault,
+        ensureSharingKeypair: () => ensureSharingKeypair(),
       }}
     >
       {children}

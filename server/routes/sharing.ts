@@ -1,6 +1,6 @@
 import { Router, Response } from 'express';
 import { getDatabase } from '../db';
-import { generateUuid } from '../crypto';
+import { generateUuid, isValidKekEnvelopePayload } from '../crypto';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware';
 
 export const sharingRouter = Router();
@@ -48,8 +48,8 @@ sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequ
   const userId = req.user!.id;
   const { publicKeyJwk, encryptedPrivateKey, keyVersion = 1 } = req.body;
 
-  if (!publicKeyJwk || !encryptedPrivateKey) {
-    res.status(400).json({ error: 'Public key JWK and encrypted private key are required.' });
+  if (!publicKeyJwk || !isValidKekEnvelopePayload(encryptedPrivateKey)) {
+    res.status(400).json({ error: 'Public key JWK and a valid client-encrypted private key envelope are required.' });
     return;
   }
 

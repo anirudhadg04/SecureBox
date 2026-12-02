@@ -317,6 +317,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onC
 
       {mode === 'forgot' && (
         <div style={{ marginTop: '16px' }}>
+          <Banner variant='warning' title='Zero-Knowledge Recovery Limit'>
+            Resetting a forgotten password restores account login, but keys wrapped with your previous password cannot be decrypted with a new password.
+          </Banner>
           {!resetToken ? (
             <form onSubmit={handleForgot}>
               <div className='form-group' style={{ marginBottom: '16px' }}>

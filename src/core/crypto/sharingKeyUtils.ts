@@ -212,3 +212,176 @@ export async function unwrapKeyAsRecipient(
 
   return new Uint8Array(decryptedRaw);
 }
+
+const KEK_PBKDF2_ITERATIONS = 600_000;
+
+export interface KekEnvelope {
+  v: 1;
+  alg: 'AES-256-GCM';
+  iv: string;
+  ct: string;
+}
+
+function bytesToBase64(bytes: Uint8Array): string {
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function base64ToBytes(base64: string): Uint8Array {
+  const binaryString = atob(base64);
+  const bytes = new Uint8Array(binaryString.length);
+  for (let i = 0; i < binaryString.length; i++) {
+    bytes[i] = binaryString.charCodeAt(i);
+  }
+  return bytes;
+}
+
+/**
+ * Derives a non-extractable 256-bit AES-GCM Master Key Encryption Key (KEK)
+ * from the user's passphrase and immutable user ID using PBKDF2-SHA256.
+ */
+export async function deriveMasterKek(password: string, userId: string): Promise<CryptoKey> {
+  if (!password || !userId) {
+    throw new Error('Password and user ID are required to derive the vault KEK.');
+  }
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey(
+    'raw',
+    enc.encode(password),
+    { name: 'PBKDF2' },
+    false,
+    ['deriveKey']
+  );
+
+  return crypto.subtle.deriveKey(
+    {
+      name: 'PBKDF2',
+      salt: enc.encode(`SecureBox:KEK:v1:${userId}`),
+      iterations: KEK_PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    { name: 'AES-GCM', length: 256 },
+    false,
+    ['encrypt', 'decrypt']
+  );
+}
+
+async function encryptWithKek(plaintext: Uint8Array, kek: CryptoKey, aad: string): Promise<string> {
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const ct = await crypto.subtle.encrypt(
+    {
+      name: 'AES-GCM',
+      iv,
+      additionalData: new TextEncoder().encode(aad),
+    },
+    kek,
+    plaintext as BufferSource
+  );
+
+  const envelope: KekEnvelope = {
+    v: 1,
+    alg: 'AES-256-GCM',
+    iv: bytesToBase64(iv),
+    ct: bytesToBase64(new Uint8Array(ct)),
+  };
+  return JSON.stringify(envelope);
+}
+
+async function decryptWithKek(payload: string, kek: CryptoKey, aad: string): Promise<Uint8Array> {
+  let parsed: Partial<KekEnvelope>;
+  try {
+    parsed = JSON.parse(payload);
+  } catch {
+    throw new Error('Invalid encrypted key envelope format.');
+  }
+
+  if (parsed.v !== 1 || parsed.alg !== 'AES-256-GCM' || typeof parsed.iv !== 'string' || typeof parsed.ct !== 'string') {
+    throw new Error('Unsupported or malformed key envelope.');
+  }
+
+  const iv = base64ToBytes(parsed.iv);
+  const ct = base64ToBytes(parsed.ct);
+  if (iv.length !== 12 || ct.length < 16) {
+    throw new Error('Invalid key envelope nonce or ciphertext length.');
+  }
+
+  const decrypted = await crypto.subtle.decrypt(
+    {
+      name: 'AES-GCM',
+      iv: iv as BufferSource,
+      additionalData: new TextEncoder().encode(aad),
+    },
+    kek,
+    ct as BufferSource
+  );
+  return new Uint8Array(decrypted);
+}
+
+/**
+ * Checks whether a serialized string is a Stage-1 KEK-encrypted envelope.
+ */
+export function isKekEnvelope(payload: string): boolean {
+  try {
+    const parsed = JSON.parse(payload);
+    return parsed?.v === 1 && parsed?.alg === 'AES-256-GCM' && typeof parsed?.iv === 'string' && typeof parsed?.ct === 'string';
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Encrypts the user's ECDH P-256 private JWK with their client-derived KEK before upload.
+ */
+export async function wrapPrivateJwkWithKek(
+  privateJwk: JsonWebKey,
+  kek: CryptoKey,
+  userId: string
+): Promise<string> {
+  const bytes = new TextEncoder().encode(JSON.stringify(privateJwk));
+  return encryptWithKek(bytes, kek, `SecureBox:PrivateJwk:v1:${userId}`);
+}
+
+/**
+ * Decrypts the user's ECDH P-256 private JWK using their client-derived KEK.
+ */
+export async function unwrapPrivateJwkWithKek(
+  encryptedPayload: string,
+  kek: CryptoKey,
+  userId: string
+): Promise<JsonWebKey> {
+  const decrypted = await decryptWithKek(encryptedPayload, kek, `SecureBox:PrivateJwk:v1:${userId}`);
+  return JSON.parse(new TextDecoder().decode(decrypted)) as JsonWebKey;
+}
+
+/**
+ * Encrypts a document's 256-bit AES key (hex) with the owner's KEK before upload.
+ */
+export async function wrapOwnerKeyWithKek(
+  keyHex: string,
+  kek: CryptoKey,
+  userId: string
+): Promise<string> {
+  const trimmed = keyHex.trim();
+  if (!trimmed) {
+    throw new Error('Document key cannot be empty.');
+  }
+  const bytes = new TextEncoder().encode(trimmed);
+  return encryptWithKek(bytes, kek, `SecureBox:OwnerDocKey:v1:${userId}`);
+}
+
+/**
+ * Decrypts a document's wrapped owner key using the owner's KEK.
+ */
+export async function unwrapOwnerKeyWithKek(
+  wrappedKeyOwner: string,
+  kek: CryptoKey,
+  userId: string
+): Promise<string> {
+  const decrypted = await decryptWithKek(wrappedKeyOwner, kek, `SecureBox:OwnerDocKey:v1:${userId}`);
+  return new TextDecoder().decode(decrypted);
+}
