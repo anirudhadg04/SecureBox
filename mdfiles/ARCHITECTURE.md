@@ -1,0 +1,125 @@
+# SecureBox — System Architecture
+
+## 1. Architectural Overview
+
+SecureBox is a full-stack document protection vault and encrypted sharing platform built with a **React 18 + Vite** frontend, an **Express 5** API server, and a **SQLite (`better-sqlite3`)** persistence layer.
+
+```
+┌─────────────────────────────────────────────────────────────────────────┐
+│                        Browser (Client Sandbox)                         │
+│                                                                         │
+│  ┌──────────────────────┐   ┌───────────────────────┐                  │
+│  │   React 18 UI Layer  │   │  AuthContext           │                  │
+│  │  • EncryptPanel      │◄──┤  • sessionEpoch       │                  │
+│  │  • DecryptPanel      │   │  • AbortController    │                  │
+│  │  • VaultPanel        │   │  • 401 Fail-Closed    │                  │
+│  │  • ShareModal        │   └───────────┬───────────┘                  │
+│  └──────────┬───────────┘               │                               │
+│             ▼                           ▼                               │
+│  ┌──────────────────────────────────────────────────┐                  │
+│  │           Core Crypto & Archive Engine           │                  │
+│  │  • AES-256-GCM (aesGcm.ts)  • .sbox v1/v2        │                  │
+│  │  • ECDH P-256 + HKDF        • SHA-256 Hashing    │                  │
+│  └──────────────────────┬───────────────────────────┘                  │
+│                         │  src/services/api.ts                          │
+└─────────────────────────┼───────────────────────────────────────────────┘
+                          │ HTTPS / Vite Proxy (/api -> :3001)
+                          │ HttpOnly Cookie + X-SecureBox-CSRF
+                          ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│                     Express 5 API Server (server/)                      │
+│                                                                         │
+│  Security Headers ──► Session & CSRF Middleware ──► Rate Limiter        │
+│                                                                         │
+│  ┌─────────────────┐  ┌──────────────────────┐  ┌────────────────────┐ │
+│  │ /api/auth       │  │ /api/documents       │  │ /api/sharing       │ │
+│  │ register, login │  │ list, upload,        │  │ keypair, share,    │ │
+│  │ logout, me,     │  │ download, delete     │  │ shared-with-me,    │ │
+│  │ password reset  │  │ (50 MB JSON limit)   │  │ shared-by-me,      │ │
+│  └────────┬────────┘  └──────────┬───────────┘  │ revoke             │ │
+│           │                      │              └─────────┬──────────┘ │
+│           ▼                      ▼                        ▼            │
+│  ┌──────────────────────────────────────────────────────────────────┐  │
+│  │       SQLite (better-sqlite3, WAL mode, Foreign Keys ON)         │  │
+│  │       + Local Encrypted Blob Storage (data/)                     │  │
+│  └──────────────────────────────────────────────────────────────────┘  │
+└─────────────────────────────────────────────────────────────────────────┘
+```
+
+---
+
+## 2. Module Boundaries
+
+### Frontend (`src/`)
+- **`src/core/crypto/`**: Pure Web Crypto (`crypto.subtle`) primitives.
+  - `aesGcm.ts`: AES-256-GCM encryption/decryption with 96-bit nonces, 128-bit tags, and AAD support.
+  - `keyUtils.ts`: 256-bit AES key generation, hex/raw import/export.
+  - `sharingKeyUtils.ts`: ECDH P-256 keypair generation, HKDF-SHA256 derivation, and recipient-bound key wrapping/unwrapping.
+  - `service.ts`: High-level encryption/decryption orchestration and universal `.sbox` v1/v2 routing.
+- **`src/core/envelope/`**: Binary `.sbox` container serialization (`format.ts`, `pack.ts`, `unpack.ts`, `archiveEnvelope.ts`, `errors.ts`).
+- **`src/core/archive/`**: Multi-file manifest creation, path sanitization, deduplication (`archiveService.ts`), and ZIP restoration (`zipRestore.ts`).
+- **`src/core/hashing/`**: SHA-256 digest calculation (`sha256.ts`) and comparison (`compare.ts`).
+- **`src/services/api.ts`**: Typed HTTP client with CSRF header injection, abort signal support, and `401` session teardown callbacks.
+- **`src/ui/`**: React components (`EncryptPanel.tsx`, `DecryptPanel.tsx`, `VaultPanel.tsx`, `ShareModal.tsx`, `SendDecryptionKeyModal.tsx`, `AuthModal.tsx`) and `AuthContext.tsx`.
+
+### Backend (`server/`)
+- **`server/index.ts`**: Express 5 app factory (`createApp`), security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, conditional HSTS), `Cache-Control: no-store` on `/api`, JSON body limit (`50mb`), and static `dist/` serving in production.
+- **`server/db.ts`**: SQLite initialization (`WAL` mode, `foreign_keys = ON`) and 7-table schema.
+- **`server/crypto.ts`**: Server-side PBKDF2-SHA512 password hashing (600,000 iterations), random token generation, and SHA-256 token hashing.
+- **`server/middleware.ts`**: `sessionMiddleware`, `requireAuth`, `requireCsrf`, and `authLimiter`.
+- **`server/routes/`**: Modular routers for `auth.ts`, `documents.ts`, and `sharing.ts`.
+
+---
+
+## 3. Binary Envelope Formats (`.sbox`)
+
+### `.sbox` v1 (Single File)
+| Offset | Length | Type | Description |
+| :--- | :--- | :--- | :--- |
+| `0..3` | 4 bytes | ASCII | Magic bytes: `"SBOX"` (`0x53 0x42 0x4F 0x58`) |
+| `4` | 1 byte | `uint8` | Version: `0x01` |
+| `5` | 1 byte | `uint8` | Algorithm: `0x01` (AES-256-GCM) |
+| `6` | 1 byte | `uint8` | Nonce length: `0x0C` (12 bytes) |
+| `7..18` | 12 bytes | `bytes` | Cryptographically secure random nonce (IV) |
+| `19..20` | 2 bytes | `uint16 BE` | Metadata byte length `M` (max 4096 bytes) |
+| `21..N` | `M` bytes | UTF-8 JSON | Metadata (`{ originalName, mimeType, size, createdAt }`) — **bound as AAD** |
+| `N+1..` | Variable | `bytes` | Ciphertext + 128-bit AES-GCM authentication tag |
+
+### `.sbox` v2 (Multi-File Archive)
+| Offset | Length | Type | Description |
+| :--- | :--- | :--- | :--- |
+| `0..3` | 4 bytes | ASCII | Magic bytes: `"SBOX"` (`0x53 0x42 0x4F 0x58`) |
+| `4` | 1 byte | `uint8` | Version: `0x02` |
+| `5` | 1 byte | `uint8` | Algorithm: `0x01` (AES-256-GCM) |
+| `6` | 1 byte | `uint8` | Nonce length: `0x0C` (12 bytes) |
+| `7..18` | 12 bytes | `bytes` | Cryptographically secure random nonce (IV) |
+| `19..22` | 4 bytes | `uint32 BE` | Manifest byte length `M` (max 1 MiB) |
+| `23..N` | `M` bytes | UTF-8 JSON | Manifest (`version`, `archiveName`, `fileCount`, `totalPlaintextSize`, `files`) — **bound as AAD** |
+| `N+1..` | Variable | `bytes` | Concatenated file payloads + 128-bit AES-GCM authentication tag |
+
+---
+
+## 4. Database Schema & API Surface
+
+### SQLite Tables (`server/db.ts`)
+1. `users`: Account identity, PBKDF2-SHA512 hash + salt, role, `storage_quota_bytes` (default 100 MiB).
+2. `user_keypairs`: Per-user ECDH P-256 public JWK, private key material, and `key_version`.
+3. `sessions`: SHA-256 hashed 256-bit session tokens, `csrf_token`, expiration, IP, and User-Agent.
+4. `password_resets`: Single-use hashed reset tokens with expiry.
+5. `documents`: Document metadata, `storage_path`, `sha256_ciphertext`, and `wrapped_key_owner`.
+6. `document_shares`: Recipient-bound `wrapped_key_recipient`, `ephemeral_public_key_jwk`, `permission`, and `status` (`active`/`revoked`).
+7. `audit_logs`: Schema for security/access audit trail (currently awaiting Stage 2 instrumentation).
+
+### REST Endpoints
+- **Auth (`/api/auth`)**: `POST /register`, `POST /login`, `POST /logout`, `GET /me`, `POST /forgot-password`, `POST /reset-password`
+- **Documents (`/api/documents`)**: `GET /`, `POST /`, `GET /:id/download`, `DELETE /:id`
+- **Sharing (`/api/sharing`)**: `GET /public-key/:username`, `POST /keypair`, `GET /keypair`, `POST /share`, `GET /shared-with-me`, `GET /shared-by-me`, `POST /revoke`
+- **Health**: `GET /api/health`
+
+---
+
+## 5. Known Architectural Gaps (Targeted in Implementation Plan)
+
+1. **Key Custody Gap (Critical):** Currently, `wrapped_key_owner` in `documents` and `encrypted_private_key` in `user_keypairs` are transmitted and stored in plaintext hex/JWK form rather than wrapped client-side with a user-derived KEK. Stage 1 resolves this.
+2. **Audit Log Pipeline:** The `audit_logs` table is defined in `server/db.ts` but routes do not yet write audit events. Stage 2 resolves this.
+3. **Production ESM `__dirname`:** `server/index.ts` references `__dirname` in production static serving; ESM modules require `fileURLToPath(import.meta.url)` (Stage 2).
