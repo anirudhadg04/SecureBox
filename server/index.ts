@@ -2,6 +2,7 @@ import express, { Request, Response } from 'express';
 import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import path from 'path';
+import { fileURLToPath } from 'url';
 import { getDatabase } from './db';
 import { sessionMiddleware } from './middleware';
 import { authRouter } from './routes/auth';
@@ -9,6 +10,9 @@ import { documentsRouter } from './routes/documents';
 import { sharingRouter } from './routes/sharing';
 
 dotenv.config();
+
+// ESM has no __dirname; derive it from this module's URL.
+const serverDir = path.dirname(fileURLToPath(import.meta.url));
 
 export function createApp(): express.Express {
   const app = express();
@@ -57,9 +61,10 @@ export function createApp(): express.Express {
 
   // Serve static files in production
   if (process.env.NODE_ENV === 'production') {
-    const distPath = path.resolve(__dirname, '../dist');
+    const distPath = path.resolve(serverDir, '../dist');
     app.use(express.static(distPath));
-    app.get('*', (_req: Request, res: Response) => {
+    // SPA fallback for non-API routes. Express 5 (path-to-regexp v8) rejects a bare '*' path.
+    app.get(/^(?!\/api(?:\/|$)).*/, (_req: Request, res: Response) => {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   }

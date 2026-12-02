@@ -96,9 +96,49 @@ export function requireCsrf(req: AuthenticatedRequest, res: Response, next: Next
 }
 
 /**
- * Lightweight rate-limiting map in memory.
+ * Lightweight rate-limiting map in memory, bounded so that IP-spraying traffic
+ * cannot grow it without limit:
+ *  - expired entries are swept on a periodic timer and whenever the map hits capacity;
+ *  - if it is still full after a sweep, the oldest entries (Map insertion order) are evicted.
  */
 const rateLimitStore = new Map<string, { count: number; resetTime: number }>();
+export const RATE_LIMIT_MAX_ENTRIES = 10_000;
+const RATE_LIMIT_SWEEP_INTERVAL_MS = 60 * 1000;
+
+/** Removes every expired entry. Returns the number removed. */
+export function sweepRateLimitStore(now = Date.now()): number {
+  let removed = 0;
+  for (const [key, record] of rateLimitStore) {
+    if (now > record.resetTime) {
+      rateLimitStore.delete(key);
+      removed++;
+    }
+  }
+  return removed;
+}
+
+function ensureRateLimitCapacity(now: number): void {
+  if (rateLimitStore.size < RATE_LIMIT_MAX_ENTRIES) return;
+  sweepRateLimitStore(now);
+  // Still full of live entries: evict oldest-inserted until there is room for one more.
+  const iter = rateLimitStore.keys();
+  while (rateLimitStore.size >= RATE_LIMIT_MAX_ENTRIES) {
+    const oldest = iter.next();
+    if (oldest.done) break;
+    rateLimitStore.delete(oldest.value);
+  }
+}
+
+export function getRateLimitStoreSize(): number {
+  return rateLimitStore.size;
+}
+
+export function resetRateLimitStore(): void {
+  rateLimitStore.clear();
+}
+
+// unref() so the sweeper never keeps the process (or a test runner) alive.
+setInterval(() => sweepRateLimitStore(), RATE_LIMIT_SWEEP_INTERVAL_MS).unref();
 
 export function createRateLimiter(windowMs: number, maxRequests: number, message = 'Too many requests, please try again later.') {
   return (req: Request, res: Response, next: NextFunction): void => {
@@ -108,6 +148,12 @@ export function createRateLimiter(windowMs: number, maxRequests: number, message
 
     const record = rateLimitStore.get(key);
     if (!record || now > record.resetTime) {
+      if (record) {
+        // Re-insert so Map order reflects recency for oldest-first eviction.
+        rateLimitStore.delete(key);
+      } else {
+        ensureRateLimitCapacity(now);
+      }
       rateLimitStore.set(key, { count: 1, resetTime: now + windowMs });
       return next();
     }

@@ -4,6 +4,7 @@ import path from 'path';
 import { getDatabase } from '../db';
 import { generateUuid, isValidKekEnvelopePayload } from '../crypto';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware';
+import { audit } from '../audit';
 
 export const documentsRouter = Router();
 
@@ -102,6 +103,7 @@ documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, 
   `).get(userId) as { total_used: number };
 
   if (usageRow.total_used + ciphertextSize > req.user!.storageQuotaBytes) {
+    audit(req, { userId, action: 'document.upload', resourceType: 'document', status: 'denied', details: { reason: 'quota_exceeded', sizeBytes: ciphertextSize } });
     res.status(413).json({ error: 'Storage quota exceeded. Please free up space before uploading.' });
     return;
   }
@@ -114,6 +116,7 @@ documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, 
   try {
     fs.writeFileSync(filePath, cipherBuffer);
   } catch {
+    audit(req, { userId, action: 'document.upload', resourceType: 'document', resourceId: docId, status: 'failure', details: { reason: 'storage_write_failed' } });
     res.status(500).json({ error: 'Failed to write document to vault storage.' });
     return;
   }
@@ -139,6 +142,7 @@ documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, 
     now,
     now
   );
+  audit(req, { userId, action: 'document.upload', resourceType: 'document', resourceId: docId, status: 'success', details: { sizeBytes: ciphertextSize, formatVersion: formatVersion === 2 ? 2 : 1, fileCount } });
 
   res.status(201).json({
     id: docId,
@@ -155,7 +159,7 @@ documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, 
  */
 documentsRouter.get('/:id/download', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
   const userId = req.user!.id;
-  const docId = req.params.id;
+  const docId = String(req.params.id);
   const db = getDatabase();
 
   // Object-level authorization: owner OR active share recipient
@@ -175,15 +179,18 @@ documentsRouter.get('/:id/download', requireAuth, (req: AuthenticatedRequest, re
   } | undefined;
 
   if (!doc) {
+    audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'denied' });
     res.status(404).json({ error: 'Document not found or access denied.' });
     return;
   }
 
   if (!fs.existsSync(doc.storage_path)) {
+    audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'failure', details: { reason: 'artifact_missing' } });
     res.status(404).json({ error: 'Stored document artifact is missing on server.' });
     return;
   }
 
+  audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'success', details: { access: doc.owner_id === userId ? 'owner' : 'share_recipient' } });
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(doc.name)}.sbox"`);
   const stream = fs.createReadStream(doc.storage_path);
@@ -196,7 +203,7 @@ documentsRouter.get('/:id/download', requireAuth, (req: AuthenticatedRequest, re
  */
 documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
   const userId = req.user!.id;
-  const docId = req.params.id;
+  const docId = String(req.params.id);
   const { wrappedKeyOwner } = req.body;
 
   if (!isValidKekEnvelopePayload(wrappedKeyOwner)) {
@@ -211,9 +218,11 @@ documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, (req: Authen
   `).run(wrappedKeyOwner, Date.now(), docId, userId);
 
   if (result.changes === 0) {
+    audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'denied' });
     res.status(404).json({ error: 'Document not found or access denied.' });
     return;
   }
+  audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'success' });
 
   res.json({ message: 'Document key upgraded to zero-knowledge envelope.' });
 });
@@ -224,7 +233,7 @@ documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, (req: Authen
  */
 documentsRouter.delete('/:id', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
   const userId = req.user!.id;
-  const docId = req.params.id;
+  const docId = String(req.params.id);
   const db = getDatabase();
 
   // Strict ownership check
@@ -234,6 +243,7 @@ documentsRouter.delete('/:id', requireAuth, requireCsrf, (req: AuthenticatedRequ
   } | undefined;
 
   if (!doc) {
+    audit(req, { userId, action: 'document.delete', resourceType: 'document', resourceId: docId, status: 'denied' });
     res.status(404).json({ error: 'Document not found or access denied.' });
     return;
   }
@@ -249,6 +259,7 @@ documentsRouter.delete('/:id', requireAuth, requireCsrf, (req: AuthenticatedRequ
 
   // Cascade delete cleans up document_shares
   db.prepare(`DELETE FROM documents WHERE id = ?`).run(docId);
+  audit(req, { userId, action: 'document.delete', resourceType: 'document', resourceId: docId, status: 'success' });
 
   res.json({ message: 'Document permanently deleted from vault.' });
 });

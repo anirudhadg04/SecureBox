@@ -2,6 +2,7 @@ import { Router, Response } from 'express';
 import { getDatabase } from '../db';
 import { generateUuid, isValidKekEnvelopePayload } from '../crypto';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware';
+import { audit } from '../audit';
 
 export const sharingRouter = Router();
 
@@ -49,6 +50,7 @@ sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequ
   const { publicKeyJwk, encryptedPrivateKey, keyVersion = 1 } = req.body;
 
   if (!publicKeyJwk || !isValidKekEnvelopePayload(encryptedPrivateKey)) {
+    audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'failure', details: { reason: 'invalid_envelope' } });
     res.status(400).json({ error: 'Public key JWK and a valid client-encrypted private key envelope are required.' });
     return;
   }
@@ -71,6 +73,7 @@ sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequ
     now
   );
 
+  audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'success', details: { version: keyVersion } });
   res.json({ message: 'Sharing keypair registered successfully.' });
 });
 
@@ -127,6 +130,7 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
   // Verify sender is owner of the document
   const doc = db.prepare(`SELECT id, name FROM documents WHERE id = ? AND owner_id = ?`).get(documentId, senderId);
   if (!doc) {
+    audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: String(documentId), status: 'denied', details: { reason: 'not_owner' } });
     res.status(404).json({ error: 'Document not found or you are not the owner.' });
     return;
   }
@@ -137,11 +141,13 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
   ) as { id: string; username: string } | undefined;
 
   if (!recipient) {
+    audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: documentId, status: 'failure', details: { reason: 'unknown_recipient' } });
     res.status(404).json({ error: 'Recipient username not found.' });
     return;
   }
 
   if (recipient.id === senderId) {
+    audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: documentId, status: 'failure', details: { reason: 'self_share' } });
     res.status(400).json({ error: 'Cannot share a document with yourself.' });
     return;
   }
@@ -170,6 +176,8 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
     JSON.stringify(ephemeralPublicKeyJwk),
     now
   );
+
+  audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document_share', resourceId: shareId, status: 'success', details: { documentId, recipientId: recipient.id } });
 
   res.status(201).json({
     shareId,
@@ -281,6 +289,7 @@ sharingRouter.post('/revoke', requireAuth, requireCsrf, (req: AuthenticatedReque
   `).get(shareId, userId, userId);
 
   if (!share) {
+    audit(req, { userId, action: 'sharing.revoke', resourceType: 'document_share', resourceId: String(shareId), status: 'denied' });
     res.status(404).json({ error: 'Share grant not found or permission denied.' });
     return;
   }
@@ -288,5 +297,6 @@ sharingRouter.post('/revoke', requireAuth, requireCsrf, (req: AuthenticatedReque
   const now = Date.now();
   db.prepare(`UPDATE document_shares SET status = 'revoked', revoked_at = ? WHERE id = ?`).run(now, shareId);
 
+  audit(req, { userId, action: 'sharing.revoke', resourceType: 'document_share', resourceId: shareId, status: 'success' });
   res.json({ message: 'Document share grant revoked successfully.' });
 });

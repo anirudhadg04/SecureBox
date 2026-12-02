@@ -9,11 +9,19 @@ import {
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_MS,
 } from '../middleware';
+import { audit } from '../audit';
 
 export const authRouter = Router();
 
 // Rate limiter for auth attempts: max 10 requests per minute per IP
 const authLimiter = createRateLimiter(60 * 1000, 10, 'Too many authentication attempts. Please wait a minute.');
+
+/**
+ * The dev-only reset token preview requires BOTH a non-production NODE_ENV and an explicit opt-in flag.
+ */
+export function isDevResetPreviewEnabled(): boolean {
+  return process.env.NODE_ENV !== 'production' && process.env.SECUREBOX_DEV_RESET_PREVIEW === 'true';
+}
 
 // Helper to set session cookie
 function setSessionCookie(res: Response, token: string): void {
@@ -54,6 +62,7 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
   const existing = db.prepare(`SELECT id FROM users WHERE username = ? OR email = ?`).get(cleanUsername, cleanEmail);
   if (existing) {
     // Generic response to prevent account enumeration
+    audit(req, { action: 'auth.register', resourceType: 'user', status: 'failure', details: { reason: 'duplicate' } });
     res.status(400).json({ error: 'Username or email is already registered.' });
     return;
   }
@@ -90,6 +99,7 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
     );
 
     setSessionCookie(res, sessionToken);
+    audit(req, { userId, action: 'auth.register', resourceType: 'user', resourceId: userId, status: 'success' });
 
     res.status(201).json({
       user: {
@@ -102,6 +112,7 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
       csrfToken,
     });
   } catch {
+    audit(req, { action: 'auth.register', resourceType: 'user', status: 'failure', details: { reason: 'server_error' } });
     res.status(500).json({ error: 'Failed to create user account.' });
   }
 });
@@ -138,12 +149,14 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
     if (!user) {
       // Always perform a dummy comparison to mitigate timing attacks
       await verifyPassword(password, '00'.repeat(32), '00'.repeat(64));
+      audit(req, { action: 'auth.login', resourceType: 'user', status: 'failure', details: { reason: 'unknown_account' } });
       res.status(401).json({ error: 'Invalid username/email or password.' });
       return;
     }
 
     const isValid = await verifyPassword(password, user.password_salt, user.password_hash);
     if (!isValid) {
+      audit(req, { userId: user.id, action: 'auth.login', resourceType: 'user', resourceId: user.id, status: 'failure', details: { reason: 'bad_password' } });
       res.status(401).json({ error: 'Invalid username/email or password.' });
       return;
     }
@@ -171,6 +184,7 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
     );
 
     setSessionCookie(res, sessionToken);
+    audit(req, { userId: user.id, action: 'auth.login', resourceType: 'session', resourceId: sessionId, status: 'success' });
 
     res.json({
       user: {
@@ -195,6 +209,7 @@ authRouter.post('/logout', requireAuth, requireCsrf, (req: AuthenticatedRequest,
     const db = getDatabase();
     db.prepare(`DELETE FROM sessions WHERE id = ?`).run(req.sessionId);
   }
+  audit(req, { userId: req.user!.id, action: 'auth.logout', resourceType: 'session', resourceId: req.sessionId ?? null, status: 'success' });
   res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
   res.json({ message: 'Logged out successfully.' });
 });
@@ -242,11 +257,16 @@ authRouter.post('/forgot-password', authLimiter, (req: AuthenticatedRequest, res
       VALUES (?, ?, ?, ?, 0, ?)
     `).run(resetId, user.id, tokenHash, expiresAt, now);
 
-    // In local development, return the token for testing purposes if not production
-    if (process.env.NODE_ENV !== 'production') {
+    audit(req, { userId: user.id, action: 'auth.password_reset_request', resourceType: 'user', resourceId: user.id, status: 'success' });
+
+    // Without an email transport, local development can opt in to receiving the token in the response.
+    // Never in production, and never unless explicitly enabled.
+    if (isDevResetPreviewEnabled()) {
       res.json({ message: genericSuccess, devResetToken: rawResetToken });
       return;
     }
+  } else {
+    audit(req, { action: 'auth.password_reset_request', resourceType: 'user', status: 'failure', details: { reason: 'unknown_account' } });
   }
 
   res.json({ message: genericSuccess });
@@ -272,6 +292,7 @@ authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest
   `).get(tokenHash) as { id: string; user_id: string; expires_at: number; used: number } | undefined;
 
   if (!reset || reset.used === 1 || now > reset.expires_at) {
+    audit(req, { userId: reset?.user_id ?? null, action: 'auth.password_reset', resourceType: 'user', resourceId: reset?.user_id ?? null, status: 'failure', details: { reason: !reset ? 'unknown_token' : reset.used === 1 ? 'token_used' : 'token_expired' } });
     res.status(400).json({ error: 'Reset token is invalid, expired, or already used.' });
     return;
   }
@@ -291,6 +312,7 @@ authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest
       db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(reset.user_id);
     });
     update();
+    audit(req, { userId: reset.user_id, action: 'auth.password_reset', resourceType: 'user', resourceId: reset.user_id, status: 'success' });
 
     res.json({
       message: 'Password has been reset successfully. Please log in with your new password.',
@@ -298,6 +320,7 @@ authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest
         'Zero-knowledge notice: Keys wrapped with your previous password cannot be decrypted with the new password unless you have a recovery backup.',
     });
   } catch {
+    audit(req, { userId: reset.user_id, action: 'auth.password_reset', resourceType: 'user', resourceId: reset.user_id, status: 'failure', details: { reason: 'server_error' } });
     res.status(500).json({ error: 'Failed to reset password.' });
   }
 });
