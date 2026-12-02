@@ -215,6 +215,31 @@ authRouter.post('/logout', requireAuth, requireCsrf, (req: AuthenticatedRequest,
 });
 
 /**
+ * POST /api/auth/verify-password
+ * Confirms the signed-in user's current password without creating a session. The client calls
+ * this before irreversible key operations (recovery re-key, recovery-kit creation) so that a
+ * mistyped password can never re-wrap the vault under a KEK nobody can reproduce.
+ */
+authRouter.post('/verify-password', authLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const { password } = req.body ?? {};
+  if (typeof password !== 'string' || !password) {
+    res.status(400).json({ error: 'Password required.' });
+    return;
+  }
+  const row = getDatabase().prepare(`SELECT password_hash, password_salt FROM users WHERE id = ?`).get(req.user!.id) as
+    | { password_hash: string; password_salt: string }
+    | undefined;
+  const ok = !!row && (await verifyPassword(password, row.password_salt, row.password_hash));
+  audit(req, { userId: req.user!.id, action: 'auth.verify_password', resourceType: 'user', resourceId: req.user!.id, status: ok ? 'success' : 'failure' });
+  if (!ok) {
+    // 403, not 401: a wrong re-entered password must not trip the client's session-expiry teardown.
+    res.status(403).json({ error: 'Incorrect password.' });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+/**
  * GET /api/auth/me
  */
 authRouter.get('/me', (req: AuthenticatedRequest, res: Response): void => {

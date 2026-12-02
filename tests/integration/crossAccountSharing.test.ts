@@ -166,6 +166,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
         recipientUsername: alice.username,
         wrappedKeyRecipient: wrappedKeyBase64,
         ephemeralPublicKeyJwk,
+        recipientKeyVersion: lookupData.keyVersion,
       }),
     });
     expect(shareRes.status).toBe(201);
@@ -290,6 +291,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
         recipientUsername: alice.username,
         wrappedKeyRecipient: 'AAECAwQFBgcICQoLDA0ODw==',
         ephemeralPublicKeyJwk: fakePublicJwk,
+        recipientKeyVersion: 1,
       }),
     });
 
@@ -321,6 +323,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
         recipientUsername: bob.username,
         wrappedKeyRecipient: 'AAECAwQFBgcICQoLDA0ODw==',
         ephemeralPublicKeyJwk: bob.publicJwk,
+        recipientKeyVersion: 1,
       }),
     });
 

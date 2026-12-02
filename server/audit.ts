@@ -78,8 +78,14 @@ export function recordAuditLog(db: Database.Database, event: AuditEvent): void {
 
 /** Convenience wrapper that fills in the client IP and default DB from the request. */
 export function audit(req: Request, event: Omit<AuditEvent, 'ipAddress'>): void {
-  recordAuditLog(getDatabase(), {
-    ...event,
-    ipAddress: req.ip || req.socket?.remoteAddress || null,
-  });
+  recordAuditLog(getDatabase(), { ...event, ipAddress: clientIp(req) });
+}
+
+/** req.ip throws once the socket is gone (e.g. an aborted upload); auditing must still succeed. */
+function clientIp(req: Request): string | null {
+  try {
+    return req.ip || req.socket?.remoteAddress || null;
+  } catch {
+    return null;
+  }
 }

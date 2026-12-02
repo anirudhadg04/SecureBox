@@ -4,7 +4,7 @@
 
 SecureBox is a full-stack web application designed to give users cryptographic control over sensitive documents and multi-file collections. Encryption, decryption, archive packaging, and asymmetric key wrapping run in the browser via the native W3C Web Crypto API (`crypto.subtle`), paired with an Express 5 + SQLite backend for encrypted vault persistence and cross-account sharing.
 
-> **Security Note:** SecureBox is under active staged development. See [mdfiles/IMPLEMENTATION_PLAN.md](./mdfiles/IMPLEMENTATION_PLAN.md) for current hardening stages (including Stage 1 client-side KEK wrapping of stored owner/private keys) and [SECURITY.md](./SECURITY.md) for the threat model.
+> **Security Note:** All four hardening stages in [mdfiles/IMPLEMENTATION_PLAN.md](./mdfiles/IMPLEMENTATION_PLAN.md) are implemented: client-side KEK custody, audit logging and backend hardening, frontend correctness, and key lifecycle (rotation, offline recovery kits, chunked large-file encryption, WCAG 2.1 AA). See [SECURITY.md](./SECURITY.md) for the threat model and the exact guarantees and limits.
 
 ---
 
@@ -33,11 +33,12 @@ SecureBox is a full-stack web application designed to give users cryptographic c
 
 ### Key Modules
 - **`src/core/crypto/`**: AES-256-GCM encryption/decryption (`aesGcm.ts`), 256-bit key utilities (`keyUtils.ts`), ECDH P-256 + HKDF-SHA256 key wrapping (`sharingKeyUtils.ts`), and high-level `.sbox` routing (`service.ts`).
-- **`src/core/envelope/`**: Binary `.sbox` v1 (single-file) and v2 (archive) packing, unpacking, and strict bounds validation.
+- **`src/core/envelope/`**: Binary `.sbox` v1 (single-file), v2 (archive) and v3 (chunked large file, `chunkedEnvelope.ts`) packing, unpacking, and strict bounds validation.
+- **`src/core/recovery/`**: Shamir's Secret Sharing over GF(256) (`shamir.ts`) and the offline recovery kit: codes, shares, and KEK escrow (`recoveryKit.ts`).
 - **`src/core/archive/`**: Multi-file packaging, path traversal sanitization, NTFS case-folding deduplication, per-file SHA-256 verification, and ZIP restoration.
 - **`src/core/hashing/`**: Canonical SHA-256 digest generation and comparison.
-- **`src/ui/`**: Glassmorphic React UI with `AuthContext` (`sessionEpoch`-based fail-closed teardown, `AbortController` cancellation, and `401` auto-logout).
-- **`server/`**: Express 5 backend (`index.ts`), `better-sqlite3` WAL database (`db.ts`), PBKDF2-SHA512 auth (`crypto.ts`), CSRF/rate-limit middleware (`middleware.ts`), and modular routes (`auth.ts`, `documents.ts`, `sharing.ts`).
+- **`src/ui/`**: Glassmorphic React UI with `AuthContext` (`sessionEpoch`-based fail-closed teardown, `AbortController` cancellation, `401` auto-logout, sharing-key rotation, and vault recovery), plus `KeySecurityPanel` for managing keys and recovery kits.
+- **`server/`**: Express 5 backend (`index.ts`), `better-sqlite3` WAL database (`db.ts`), PBKDF2-SHA512 auth (`crypto.ts`), CSRF/rate-limit middleware (`middleware.ts`), audit logging (`audit.ts`), and modular routes (`auth.ts`, `documents.ts`, `sharing.ts`, `recovery.ts`).
 
 ---
 
@@ -67,9 +68,34 @@ SecureBox is a full-stack web application designed to give users cryptographic c
 | `23..N` | $M$ bytes | UTF-8 JSON | Manifest (`version`, `archiveName`, `fileCount`, `totalPlaintextSize`, `files`) — **bound as AAD** |
 | `N+1..` | Variable | `bytes` | Concatenated File Payloads + 128-bit AES-GCM Authentication Tag |
 
+### Chunked Large-File Container (`.sbox` v3)
+Used automatically for single files of 32 MiB or more. Each chunk is a separate AES-256-GCM message, so files are encrypted, decrypted and uploaded one chunk at a time.
+
+| Offset | Length | Type | Description |
+| :--- | :--- | :--- | :--- |
+| `0..3` | 4 bytes | ASCII | Magic Bytes: `"SBOX"` |
+| `4` | 1 byte | `uint8` | Format Version (`0x03`) |
+| `5` | 1 byte | `uint8` | Algorithm Identifier (`0x01` = AES-256-GCM) |
+| `6` | 1 byte | `uint8` | Nonce Prefix Length (`0x08`) |
+| `7..14` | 8 bytes | `bytes` | Random Nonce Prefix |
+| `15..18` | 4 bytes | `uint32 BE` | Chunk Size in plaintext bytes (default 4 MiB) |
+| `19..20` | 2 bytes | `uint16 BE` | Metadata Byte Length $M$ (max 4096 bytes) |
+| `21..N` | $M$ bytes | UTF-8 JSON | Metadata (`{ originalName, mimeType, size, createdAt }`) |
+| `N+1..` | Variable | `bytes` | Chunks back to back: each is ciphertext + 128-bit tag |
+
+Chunk *i* uses nonce `prefix || uint32 BE(i)` and AAD `header || uint32 BE(i) || final-flag`, which authenticates the header, the chunk order and the end of the file.
+
 ---
 
-## 4. Getting Started
+## 4. Key Lifecycle & Recovery
+
+- **Sharing key rotation**: *My Vault → Key security & recovery → Rotate sharing keys* issues a new ECDH P-256 keypair (`key_version + 1`). Shares you have received are re-wrapped to the new key in your browser, and older key versions are kept (encrypted) so nothing becomes unreadable. New shares to you are issued under the new version.
+- **Recovery kit**: create a single recovery code or split it into *M-of-N* shares (Shamir's Secret Sharing). If you later reset a forgotten password, sign in with the new password, open *Key security & recovery*, and enter the code or any *M* shares. Your vault keys are re-protected under the new password, and a replacement kit is issued.
+- **Large files**: files of any size up to your storage quota are encrypted in chunks and uploaded as a binary stream (`POST /api/documents/upload`).
+
+---
+
+## 5. Getting Started
 
 ### Prerequisites
 - Node.js `v20.0.0` or higher
@@ -101,7 +127,7 @@ Open [http://localhost:3000](http://localhost:3000) in your browser.
 npx tsc --noEmit
 npm test
 ```
-Runs all **13 test files (136 tests)** across AES-GCM cryptography, `.sbox` envelope packing/unpacking, archive restoration, SHA-256 hashing, cross-account sharing, session teardown, and server authorization.
+Runs all **24 test files (233 tests)** across AES-GCM cryptography, `.sbox` v1/v2/v3 envelopes (including tampering cases), archive restoration, SHA-256 hashing, base64 encoding, Shamir secret sharing and recovery kits, cross-account sharing, key rotation and vault recovery through the real `AuthContext`, streaming binary uploads, session teardown, audit logging, server authorization, and WCAG 2.1 AA accessibility (axe-core and colour contrast).
 
 ### Production Build
 ```bash

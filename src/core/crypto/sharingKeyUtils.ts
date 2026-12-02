@@ -255,6 +255,45 @@ export async function deriveMasterKek(password: string, userId: string): Promise
   );
 }
 
+/**
+ * Derives the same 256-bit KEK as deriveMasterKek, but as raw bytes. Used only transiently,
+ * to escrow the KEK under a recovery key; callers must zero the result when done.
+ */
+export async function deriveMasterKekBytes(password: string, userId: string): Promise<Uint8Array> {
+  if (!password || !userId) {
+    throw new Error('Password and user ID are required to derive the vault KEK.');
+  }
+  const enc = new TextEncoder();
+  const baseKey = await crypto.subtle.importKey('raw', enc.encode(password), { name: 'PBKDF2' }, false, ['deriveBits']);
+  const bits = await crypto.subtle.deriveBits(
+    {
+      name: 'PBKDF2',
+      salt: enc.encode(`SecureBox:KEK:v1:${userId}`),
+      iterations: KEK_PBKDF2_ITERATIONS,
+      hash: 'SHA-256',
+    },
+    baseKey,
+    256
+  );
+  return new Uint8Array(bits);
+}
+
+/** Imports raw KEK bytes as a non-extractable AES-GCM key. */
+export async function importMasterKekBytes(raw: Uint8Array): Promise<CryptoKey> {
+  if (raw.length !== 32) throw new Error('Vault KEK must be 32 bytes.');
+  return crypto.subtle.importKey('raw', raw as BufferSource, { name: 'AES-GCM', length: 256 }, false, ['encrypt', 'decrypt']);
+}
+
+/** Seals bytes into a KEK envelope string under any AES-GCM key, bound to `aad`. */
+export async function sealEnvelope(plaintext: Uint8Array, key: CryptoKey, aad: string): Promise<string> {
+  return encryptWithKek(plaintext, key, aad);
+}
+
+/** Opens a KEK envelope string sealed by sealEnvelope. Throws on wrong key, AAD, or tampering. */
+export async function openEnvelope(payload: string, key: CryptoKey, aad: string): Promise<Uint8Array> {
+  return decryptWithKek(payload, key, aad);
+}
+
 async function encryptWithKek(plaintext: Uint8Array, kek: CryptoKey, aad: string): Promise<string> {
   const iv = crypto.getRandomValues(new Uint8Array(12));
   const ct = await crypto.subtle.encrypt(

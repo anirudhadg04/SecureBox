@@ -1,6 +1,8 @@
 import { Router, Response } from 'express';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
+import { Transform } from 'stream';
 import { getDatabase } from '../db';
 import { generateUuid, isValidKekEnvelopePayload } from '../crypto';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware';
@@ -134,7 +136,7 @@ documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, 
     ciphertextSize,
     Number.isSafeInteger(plaintextSize) ? plaintextSize : ciphertextSize,
     mimeType || 'application/octet-stream',
-    formatVersion === 2 ? 2 : 1,
+    [1, 2, 3].includes(formatVersion) ? formatVersion : 1,
     fileCount,
     filePath,
     sha256Ciphertext || '',
@@ -151,6 +153,174 @@ documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, 
     formatVersion,
     createdAt: now,
   });
+});
+
+const SBOX_MAGIC = Buffer.from('SBOX', 'ascii');
+
+class UploadAbort extends Error {
+  constructor(public readonly status: number, public readonly reason: string, message: string) {
+    super(message);
+  }
+}
+
+/**
+ * Best-effort removal of an upload temp file. On Windows the write stream may still hold the
+ * handle for a moment after a failed pipeline, so retry briefly and never throw.
+ */
+async function removeQuietly(file: string): Promise<void> {
+  try {
+    await fs.promises.rm(file, { force: true, maxRetries: 10, retryDelay: 50 });
+  } catch (err) {
+    console.error('[SecureBox] Could not remove temporary upload file:', path.basename(file), err instanceof Error ? err.message : err);
+  }
+}
+
+function headerString(req: AuthenticatedRequest, name: string): string | undefined {
+  const v = req.headers[name];
+  return typeof v === 'string' ? v : undefined;
+}
+
+/**
+ * POST /api/documents/upload
+ * Streaming binary upload for .sbox artifacts of any size up to the caller's remaining quota.
+ * The request body is the raw ciphertext (Content-Type: application/octet-stream); it is written
+ * straight to disk, never buffered or base64-encoded, and its SHA-256 is computed server-side as
+ * it streams. Metadata travels in headers:
+ *   X-SecureBox-Name            URI-encoded document name
+ *   X-SecureBox-Wrapped-Key     base64url(KEK envelope JSON)
+ *   X-SecureBox-Plaintext-Size  integer
+ *   X-SecureBox-Format-Version  1 | 2 | 3
+ *   X-SecureBox-File-Count      integer (optional, default 1)
+ *   X-SecureBox-Mime            MIME type (optional)
+ */
+documentsRouter.post('/upload', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const docId = generateUuid();
+  const storageDir = getStorageDir();
+  const finalPath = path.join(storageDir, `${docId}.sbox`);
+  const partPath = `${finalPath}.part`;
+
+  try {
+    if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/octet-stream')) {
+      throw new UploadAbort(415, 'bad_content_type', 'Upload body must be application/octet-stream.');
+    }
+
+    let name: string;
+    try {
+      name = decodeURIComponent(headerString(req, 'x-securebox-name') ?? '').trim();
+    } catch {
+      throw new UploadAbort(400, 'bad_name', 'Valid document name required.');
+    }
+    if (!name || name.length > 255) throw new UploadAbort(400, 'bad_name', 'Valid document name required.');
+
+    let wrappedKeyOwner = '';
+    try {
+      wrappedKeyOwner = Buffer.from(headerString(req, 'x-securebox-wrapped-key') ?? '', 'base64url').toString('utf8');
+    } catch {
+      /* validated below */
+    }
+    if (!isValidKekEnvelopePayload(wrappedKeyOwner)) {
+      throw new UploadAbort(400, 'invalid_envelope', 'Document key must be wrapped in a valid client-side KEK envelope.');
+    }
+
+    const plaintextSize = Number(headerString(req, 'x-securebox-plaintext-size'));
+    const formatVersion = Number(headerString(req, 'x-securebox-format-version'));
+    const fileCount = Number(headerString(req, 'x-securebox-file-count') ?? '1');
+    const mimeType = (headerString(req, 'x-securebox-mime') || 'application/octet-stream').slice(0, 255);
+    if (!Number.isSafeInteger(plaintextSize) || plaintextSize < 0) throw new UploadAbort(400, 'bad_size', 'Invalid plaintext size.');
+    if (![1, 2, 3].includes(formatVersion)) throw new UploadAbort(400, 'bad_format', 'Unsupported .sbox format version.');
+    if (!Number.isSafeInteger(fileCount) || fileCount < 1) throw new UploadAbort(400, 'bad_file_count', 'Invalid file count.');
+
+    const db = getDatabase();
+    const used = (db.prepare(`SELECT COALESCE(SUM(ciphertext_size), 0) AS total_used FROM documents WHERE owner_id = ?`).get(userId) as { total_used: number }).total_used;
+    const remaining = req.user!.storageQuotaBytes - used;
+    const declared = Number(req.headers['content-length']);
+    if (Number.isFinite(declared) && declared > remaining) {
+      throw new UploadAbort(413, 'quota_exceeded', 'Storage quota exceeded. Please free up space before uploading.');
+    }
+
+    // Count, cap, hash and sniff the stream as it passes through to disk.
+    const hash = crypto.createHash('sha256');
+    let received = 0;
+    const head: Buffer[] = [];
+    const meter = new Transform({
+      transform(chunk: Buffer, _enc, cb) {
+        received += chunk.length;
+        if (received > remaining) {
+          cb(new UploadAbort(413, 'quota_exceeded', 'Storage quota exceeded. Please free up space before uploading.'));
+          return;
+        }
+        if (received - chunk.length < SBOX_MAGIC.length) head.push(chunk);
+        hash.update(chunk);
+        cb(null, chunk);
+      },
+    });
+
+    // Piped by hand rather than with stream.pipeline: pipeline destroys the request (and its
+    // socket) on error, which would prevent the 413/400 response from ever reaching the client.
+    await new Promise<void>((resolve, reject) => {
+      const out = fs.createWriteStream(partPath, { flags: 'wx' });
+      let settled = false;
+      const fail = (e: unknown) => {
+        if (settled) return;
+        settled = true;
+        req.unpipe(meter);
+        meter.unpipe(out);
+        out.destroy();
+        reject(e);
+      };
+      meter.on('error', fail);
+      out.on('error', fail);
+      req.on('error', fail);
+      req.on('aborted', () => fail(new UploadAbort(400, 'client_aborted', 'Upload was interrupted.')));
+      out.on('finish', () => {
+        if (!settled) {
+          settled = true;
+          resolve();
+        }
+      });
+      req.pipe(meter).pipe(out);
+    });
+
+    if (received < SBOX_MAGIC.length || !Buffer.concat(head).subarray(0, SBOX_MAGIC.length).equals(SBOX_MAGIC)) {
+      throw new UploadAbort(400, 'not_sbox', 'Uploaded file is not a SecureBox .sbox artifact.');
+    }
+
+    fs.renameSync(partPath, finalPath);
+    const now = Date.now();
+    // Re-check quota at commit time so concurrent uploads cannot jointly overshoot it.
+    const committed = db.transaction((): boolean => {
+      const usedNow = (db.prepare(`SELECT COALESCE(SUM(ciphertext_size), 0) AS total_used FROM documents WHERE owner_id = ?`).get(userId) as { total_used: number }).total_used;
+      if (usedNow + received > req.user!.storageQuotaBytes) return false;
+      db.prepare(`
+        INSERT INTO documents (
+          id, owner_id, name, ciphertext_size, plaintext_size, mime_type, format_version,
+          file_count, storage_path, sha256_ciphertext, wrapped_key_owner, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `).run(docId, userId, name, received, plaintextSize, mimeType, formatVersion, fileCount, finalPath, hash.digest('hex'), wrappedKeyOwner, now, now);
+      return true;
+    })();
+    if (!committed) {
+      await removeQuietly(finalPath);
+      throw new UploadAbort(413, 'quota_exceeded', 'Storage quota exceeded. Please free up space before uploading.');
+    }
+
+    audit(req, { userId, action: 'document.upload', resourceType: 'document', resourceId: docId, status: 'success', details: { sizeBytes: received, formatVersion, fileCount, transport: 'binary' } });
+    res.status(201).json({ id: docId, name, ciphertextSize: received, formatVersion, createdAt: now });
+  } catch (err) {
+    await removeQuietly(partPath);
+    const abort = err instanceof UploadAbort ? err : null;
+    audit(req, { userId, action: 'document.upload', resourceType: 'document', status: abort?.status === 413 ? 'denied' : 'failure', details: { reason: abort?.reason ?? 'stream_error', transport: 'binary' } });
+    if (res.headersSent) return;
+    if (abort) {
+      // Stop reading an oversized or invalid body, but let the response reach the client first.
+      // Reply, then discard whatever the client is still sending; Connection: close ends the socket.
+      res.status(abort.status).set('Connection', 'close').json({ error: abort.message });
+      req.resume();
+      return;
+    }
+    res.status(500).json({ error: 'Failed to store document upload.' });
+  }
 });
 
 /**

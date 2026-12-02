@@ -18,14 +18,14 @@ import { api, VaultDocument, SharedDocumentItem, SharedByMeDocumentItem } from '
 import { formatFileSize } from '../components/common/FileDropzone';
 import { Banner } from '../components/common/Banner';
 import { ShareModal } from './ShareModal';
+import { KeySecurityPanel } from './KeySecurityPanel';
 import { useAuth } from '../context/AuthContext';
 import {
-  unwrapKeyAsRecipient,
   wrapOwnerKeyWithKek,
   isKekEnvelope,
 } from '../../core/crypto/sharingKeyUtils';
 import { bytesToHex, parseKeyFromInput } from '../../core/crypto/keyUtils';
-import { decryptAnyDocument } from '../../core/crypto/service';
+import { decryptAnyBlob } from '../../core/crypto/service';
 
 export interface VaultPanelProps {
   externalSearchQuery?: string;
@@ -70,7 +70,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const [decryptingShareId, setDecryptingShareId] = useState<string | null>(null);
   const [revokingShareId, setRevokingShareId] = useState<string | null>(null);
 
-  const { user, sharingPrivateKey, masterKek, sessionEpoch, ensureSharingKeypair, isVaultUnlocked, unlockVault } = useAuth();
+  const { user, masterKek, sessionEpoch, isVaultUnlocked, unlockVault, unwrapShareKey, vaultLockReason } = useAuth();
   const [vaultPassword, setVaultPassword] = useState<string>('');
   const [unlocking, setUnlocking] = useState<boolean>(false);
 
@@ -191,24 +191,15 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   };
 
   const handleUnwrapSharedKey = async (share: SharedDocumentItem): Promise<string | null> => {
-    let privKey = sharingPrivateKey;
-    if (!privKey && user) {
-      privKey = await ensureSharingKeypair();
-    }
-    if (!privKey || !user) {
-      setError('Sharing private key not loaded for this session. Please check your account keypair settings.');
+    if (!user || !isVaultUnlocked) {
+      setError('Unlock your vault to open documents shared with you.');
       return null;
     }
     setUnwrappingShareId(share.share_id);
     setError(null);
     try {
-      const contextInfo = `doc:${share.document_id}:recipient:${user.id}:v1`;
-      const unwrappedBytes = await unwrapKeyAsRecipient(
-        share.wrapped_key_recipient,
-        share.ephemeralPublicKeyJwk,
-        privKey,
-        contextInfo
-      );
+      // Picks the current or a retired private key according to the share's recipient_key_version.
+      const unwrappedBytes = await unwrapShareKey(share);
       const hex = bytesToHex(unwrappedBytes);
       setUnwrappedKeys((prev) => ({ ...prev, [share.share_id]: hex }));
       return hex;
@@ -236,20 +227,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     try {
       let hex = unwrappedKeys[share.share_id];
       if (!hex) {
-        let privKey = sharingPrivateKey;
-        if (!privKey && user) {
-          privKey = await ensureSharingKeypair();
+        if (!user || !isVaultUnlocked) {
+          throw new Error('Unlock your vault to open documents shared with you.');
         }
-        if (!privKey || !user) {
-          throw new Error('Your sharing private key is not loaded for this session.');
-        }
-        const contextInfo = `doc:${share.document_id}:recipient:${user.id}:v1`;
-        const unwrappedBytes = await unwrapKeyAsRecipient(
-          share.wrapped_key_recipient,
-          share.ephemeralPublicKeyJwk,
-          privKey,
-          contextInfo
-        );
+        const unwrappedBytes = await unwrapShareKey(share);
         hex = bytesToHex(unwrappedBytes);
         setUnwrappedKeys((prev) => ({ ...prev, [share.share_id]: hex }));
       }
@@ -261,11 +242,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
         throw new Error('Document ciphertext artifact is missing on server or access was revoked.');
       }
 
-      const arrayBuffer = await blob.arrayBuffer();
-      const sboxBytes = new Uint8Array(arrayBuffer);
       const cryptoKey = await parseKeyFromInput(hex);
-
-      const result = await decryptAnyDocument(sboxBytes, cryptoKey);
+      const result = await decryptAnyBlob(blob, cryptoKey);
 
       const url = URL.createObjectURL(result.downloadBlob);
       const a = document.createElement('a');
@@ -357,11 +335,18 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                 {formatFileSize(usageBytes)} / {formatFileSize(quotaBytes)} ({percentUsed}%)
               </span>
             </div>
-            <div className="meter-track">
+            <div
+              className="meter-track"
+              role="progressbar"
+              aria-label="Vault storage used"
+              aria-valuemin={0}
+              aria-valuemax={100}
+              aria-valuenow={percentUsed}
+            >
               <div className="meter-fill" style={{ width: `${percentUsed}%` }} />
             </div>
           </div>
-          <button type="button" className="btn btn-secondary btn-sm" onClick={loadData} disabled={loading} title="Refresh vault">
+          <button type="button" className="btn btn-secondary btn-sm" onClick={loadData} disabled={loading} title="Refresh vault" aria-label="Refresh vault">
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
           </button>
         </div>
@@ -386,8 +371,11 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
             fontSize: '0.85rem',
           }}
         >
-          <span>
-            <strong>Vault Keys Locked:</strong> Enter your account password to unlock your zero-knowledge private keys for this session.
+          <span id="vault-unlock-help">
+            <strong>Vault Keys Locked:</strong>{' '}
+            {vaultLockReason === 'password_mismatch'
+              ? 'Your password could not unlock the vault keys. If it was reset, use your recovery kit below.'
+              : 'Enter your account password to unlock your zero-knowledge private keys for this session.'}
           </span>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <input
@@ -395,6 +383,9 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               value={vaultPassword}
               onChange={(e) => setVaultPassword(e.target.value)}
               placeholder="Account password"
+              aria-label="Account password"
+              aria-describedby="vault-unlock-help"
+              autoComplete="current-password"
               className="input"
               style={{ padding: '6px 10px', minWidth: '180px' }}
               disabled={unlocking}
@@ -405,6 +396,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           </div>
         </form>
       )}
+
+      <KeySecurityPanel />
 
       {collaboratorFilter && (
         <div

@@ -109,7 +109,12 @@ describe('Stage 2: audit logging & backend hardening', () => {
     expect(dl.status).toBe(200);
     await dl.arrayBuffer();
 
-    // Share, denied download by non-owner before share is irrelevant; revoke
+    // Recipient publishes a keypair (v1), then owner shares to that key version and revokes
+    const recipKp = await fetch(
+      `${baseUrl}/api/sharing/keypair`,
+      authed(recipient, 'POST', { publicKeyJwk: { kty: 'EC', crv: 'P-256', x: 'rx', y: 'ry' }, encryptedPrivateKey: kekEnvelope() })
+    );
+    expect(recipKp.status).toBe(200);
     const share = await fetch(
       `${baseUrl}/api/sharing/share`,
       authed(owner, 'POST', {
@@ -117,6 +122,7 @@ describe('Stage 2: audit logging & backend hardening', () => {
         recipientUsername: recipient.username,
         wrappedKeyRecipient: 'opaque-wrapped-key',
         ephemeralPublicKeyJwk: { kty: 'EC' },
+        recipientKeyVersion: 1,
       })
     );
     expect(share.status).toBe(201);

@@ -6,6 +6,47 @@ import { audit } from '../audit';
 
 export const sharingRouter = Router();
 
+interface EcPublicJwk {
+  kty: 'EC';
+  crv: 'P-256';
+  x: string;
+  y: string;
+}
+
+function isEcPublicJwk(v: unknown): v is EcPublicJwk {
+  const j = v as (Partial<EcPublicJwk> & { d?: unknown }) | null;
+  return (
+    !!j &&
+    typeof j === 'object' &&
+    j.kty === 'EC' &&
+    j.crv === 'P-256' &&
+    typeof j.x === 'string' &&
+    typeof j.y === 'string' &&
+    j.x.length <= 64 &&
+    j.y.length <= 64 &&
+    !('d' in j) // never accept private material in a "public" key
+  );
+}
+
+function canonicalPublicJwk(j: EcPublicJwk): string {
+  return JSON.stringify({ kty: j.kty, crv: j.crv, x: j.x, y: j.y });
+}
+
+function samePublicKey(storedJson: string, candidate: EcPublicJwk): boolean {
+  try {
+    const stored = JSON.parse(storedJson) as EcPublicJwk;
+    return stored.x === candidate.x && stored.y === candidate.y && stored.crv === candidate.crv;
+  } catch {
+    return false;
+  }
+}
+
+class RotationAbort extends Error {
+  constructor(public readonly status: number, public readonly reason: string, message: string) {
+    super(message);
+  }
+}
+
 /**
  * GET /api/sharing/public-key/:username
  * Looks up a recipient's published ECDH public key (JWK) by username.
@@ -47,9 +88,9 @@ sharingRouter.get('/public-key/:username', requireAuth, (req: AuthenticatedReque
  */
 sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
   const userId = req.user!.id;
-  const { publicKeyJwk, encryptedPrivateKey, keyVersion = 1 } = req.body;
+  const { publicKeyJwk, encryptedPrivateKey } = req.body;
 
-  if (!publicKeyJwk || !isValidKekEnvelopePayload(encryptedPrivateKey)) {
+  if (!isEcPublicJwk(publicKeyJwk) || !isValidKekEnvelopePayload(encryptedPrivateKey)) {
     audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'failure', details: { reason: 'invalid_envelope' } });
     res.status(400).json({ error: 'Public key JWK and a valid client-encrypted private key envelope are required.' });
     return;
@@ -57,24 +98,31 @@ sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequ
 
   const db = getDatabase();
   const now = Date.now();
+  const existing = db.prepare(`SELECT public_key_jwk, key_version FROM user_keypairs WHERE user_id = ?`).get(userId) as
+    | { public_key_jwk: string; key_version: number }
+    | undefined;
+
+  if (existing) {
+    // Only the private-key envelope may be re-written here (e.g. re-wrapped under a new KEK).
+    // Replacing the public key would silently orphan every share wrapped to it: use /keypair/rotate.
+    if (!samePublicKey(existing.public_key_jwk, publicKeyJwk)) {
+      audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'denied', details: { reason: 'public_key_change_requires_rotation' } });
+      res.status(409).json({ error: 'A sharing keypair already exists. Use key rotation to replace it.' });
+      return;
+    }
+    db.prepare(`UPDATE user_keypairs SET encrypted_private_key = ? WHERE user_id = ?`).run(encryptedPrivateKey, userId);
+    audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'success', details: { version: existing.key_version, rewrap: true } });
+    res.json({ message: 'Sharing keypair updated.', keyVersion: existing.key_version });
+    return;
+  }
 
   db.prepare(`
     INSERT INTO user_keypairs (user_id, public_key_jwk, encrypted_private_key, key_version, created_at)
-    VALUES (?, ?, ?, ?, ?)
-    ON CONFLICT(user_id) DO UPDATE SET
-      public_key_jwk = excluded.public_key_jwk,
-      encrypted_private_key = excluded.encrypted_private_key,
-      key_version = excluded.key_version
-  `).run(
-    userId,
-    JSON.stringify(publicKeyJwk),
-    encryptedPrivateKey,
-    keyVersion,
-    now
-  );
+    VALUES (?, ?, ?, 1, ?)
+  `).run(userId, canonicalPublicJwk(publicKeyJwk), encryptedPrivateKey, now);
 
-  audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'success', details: { version: keyVersion } });
-  res.json({ message: 'Sharing keypair registered successfully.' });
+  audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'success', details: { version: 1 } });
+  res.json({ message: 'Sharing keypair registered successfully.', keyVersion: 1 });
 });
 
 /**
@@ -108,6 +156,117 @@ sharingRouter.get('/keypair', requireAuth, (req: AuthenticatedRequest, res: Resp
 });
 
 /**
+ * GET /api/sharing/keypair/history
+ * Returns the caller's retired keypairs (private keys still KEK-encrypted) so the client can
+ * open shares that were wrapped to an older public key.
+ */
+sharingRouter.get('/keypair/history', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const rows = getDatabase().prepare(`
+    SELECT key_version, public_key_jwk, encrypted_private_key, created_at, retired_at
+    FROM user_keypair_history WHERE user_id = ? ORDER BY key_version DESC
+  `).all(req.user!.id) as Array<{
+    key_version: number;
+    public_key_jwk: string;
+    encrypted_private_key: string;
+    created_at: number;
+    retired_at: number;
+  }>;
+  res.json({
+    keys: rows.map((r) => ({
+      keyVersion: r.key_version,
+      publicKeyJwk: JSON.parse(r.public_key_jwk),
+      encryptedPrivateKey: r.encrypted_private_key,
+      createdAt: r.created_at,
+      retiredAt: r.retired_at,
+    })),
+  });
+});
+
+/**
+ * POST /api/sharing/keypair/rotate
+ * Atomically retires the current keypair (key_version N) into history, installs the new one as
+ * N+1, and applies the client's re-wrapped copies of incoming shares so they bind to the new key.
+ * Body: { publicKeyJwk, encryptedPrivateKey, expectedKeyVersion,
+ *         rewrappedShares: [{ shareId, wrappedKeyRecipient, ephemeralPublicKeyJwk }] }
+ * Shares not re-wrapped keep their old recipient_key_version and stay openable via history.
+ */
+sharingRouter.post('/keypair/rotate', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+  const userId = req.user!.id;
+  const { publicKeyJwk, encryptedPrivateKey, expectedKeyVersion, rewrappedShares = [] } = req.body ?? {};
+
+  const validShares =
+    Array.isArray(rewrappedShares) &&
+    rewrappedShares.length <= 10_000 &&
+    rewrappedShares.every(
+      (r: any) =>
+        r &&
+        typeof r.shareId === 'string' &&
+        typeof r.wrappedKeyRecipient === 'string' &&
+        r.wrappedKeyRecipient.length > 0 &&
+        r.wrappedKeyRecipient.length <= 512 &&
+        isEcPublicJwk(r.ephemeralPublicKeyJwk)
+    );
+
+  if (!isEcPublicJwk(publicKeyJwk) || !isValidKekEnvelopePayload(encryptedPrivateKey) || !Number.isSafeInteger(expectedKeyVersion) || !validShares) {
+    audit(req, { userId, action: 'sharing.keypair_rotate', resourceType: 'keypair', resourceId: userId, status: 'failure', details: { reason: 'invalid_request' } });
+    res.status(400).json({ error: 'Invalid key rotation request.' });
+    return;
+  }
+
+  const db = getDatabase();
+  const now = Date.now();
+
+  try {
+    const newVersion = db.transaction((): number => {
+      const current = db.prepare(`
+        SELECT public_key_jwk, encrypted_private_key, key_version, created_at FROM user_keypairs WHERE user_id = ?
+      `).get(userId) as { public_key_jwk: string; encrypted_private_key: string; key_version: number; created_at: number } | undefined;
+
+      if (!current) throw new RotationAbort(404, 'no_keypair', 'No sharing keypair to rotate.');
+      if (current.key_version !== expectedKeyVersion) {
+        throw new RotationAbort(409, 'stale_version', 'Your keys changed in another session. Reload and try again.');
+      }
+      if (samePublicKey(current.public_key_jwk, publicKeyJwk)) {
+        throw new RotationAbort(400, 'same_key', 'Rotation requires a new keypair.');
+      }
+
+      const next = current.key_version + 1;
+      const updateShare = db.prepare(`
+        UPDATE document_shares
+        SET wrapped_key_recipient = ?, ephemeral_public_key_jwk = ?, recipient_key_version = ?
+        WHERE id = ? AND recipient_id = ? AND status = 'active'
+      `);
+      for (const r of rewrappedShares as Array<{ shareId: string; wrappedKeyRecipient: string; ephemeralPublicKeyJwk: EcPublicJwk }>) {
+        const result = updateShare.run(r.wrappedKeyRecipient, canonicalPublicJwk(r.ephemeralPublicKeyJwk), next, r.shareId, userId);
+        if (result.changes !== 1) {
+          throw new RotationAbort(409, 'share_not_rewrappable', 'A share changed during rotation. Reload and try again.');
+        }
+      }
+
+      db.prepare(`
+        INSERT INTO user_keypair_history (user_id, key_version, public_key_jwk, encrypted_private_key, created_at, retired_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+      `).run(userId, current.key_version, current.public_key_jwk, current.encrypted_private_key, current.created_at, now);
+      db.prepare(`
+        UPDATE user_keypairs SET public_key_jwk = ?, encrypted_private_key = ?, key_version = ?, created_at = ? WHERE user_id = ?
+      `).run(canonicalPublicJwk(publicKeyJwk), encryptedPrivateKey, next, now, userId);
+      return next;
+    })();
+
+    audit(req, { userId, action: 'sharing.keypair_rotate', resourceType: 'keypair', resourceId: userId, status: 'success', details: { version: newVersion, rewrappedShares: rewrappedShares.length } });
+    res.json({ keyVersion: newVersion, rewrappedShares: rewrappedShares.length });
+  } catch (err) {
+    if (err instanceof RotationAbort) {
+      audit(req, { userId, action: 'sharing.keypair_rotate', resourceType: 'keypair', resourceId: userId, status: 'failure', details: { reason: err.reason } });
+      res.status(err.status).json({ error: err.message });
+      return;
+    }
+    audit(req, { userId, action: 'sharing.keypair_rotate', resourceType: 'keypair', resourceId: userId, status: 'failure', details: { reason: 'server_error' } });
+    res.status(500).json({ error: 'Key rotation failed.' });
+  }
+});
+
+/**
  * POST /api/sharing/share
  * Creates a recipient-bound document share grant.
  */
@@ -118,9 +277,17 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
     recipientUsername,
     wrappedKeyRecipient,
     ephemeralPublicKeyJwk,
+    recipientKeyVersion,
   } = req.body;
 
-  if (!documentId || !recipientUsername || !wrappedKeyRecipient || !ephemeralPublicKeyJwk) {
+  if (
+    typeof documentId !== 'string' ||
+    typeof recipientUsername !== 'string' ||
+    typeof wrappedKeyRecipient !== 'string' ||
+    !wrappedKeyRecipient ||
+    !ephemeralPublicKeyJwk ||
+    !Number.isSafeInteger(recipientKeyVersion)
+  ) {
     res.status(400).json({ error: 'Missing required sharing parameters.' });
     return;
   }
@@ -136,9 +303,11 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
   }
 
   // Look up recipient
-  const recipient = db.prepare(`SELECT id, username FROM users WHERE lower(username) = ?`).get(
-    recipientUsername.trim().toLowerCase()
-  ) as { id: string; username: string } | undefined;
+  const recipient = db.prepare(`
+    SELECT u.id, u.username, k.key_version
+    FROM users u LEFT JOIN user_keypairs k ON k.user_id = u.id
+    WHERE lower(u.username) = ?
+  `).get(recipientUsername.trim().toLowerCase()) as { id: string; username: string; key_version: number | null } | undefined;
 
   if (!recipient) {
     audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: documentId, status: 'failure', details: { reason: 'unknown_recipient' } });
@@ -149,6 +318,14 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
   if (recipient.id === senderId) {
     audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: documentId, status: 'failure', details: { reason: 'self_share' } });
     res.status(400).json({ error: 'Cannot share a document with yourself.' });
+    return;
+  }
+
+  // The key was wrapped to the public key the sender looked up. If the recipient has rotated
+  // since, that wrap targets a retired key: refuse so the sender re-wraps to the current one.
+  if (recipient.key_version === null || recipient.key_version !== recipientKeyVersion) {
+    audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: documentId, status: 'failure', details: { reason: 'stale_recipient_key', requested: recipientKeyVersion, current: recipient.key_version } });
+    res.status(409).json({ error: 'The recipient has rotated their sharing key. Look them up again and resend.' });
     return;
   }
 
@@ -165,8 +342,8 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
   db.prepare(`
     INSERT INTO document_shares (
       id, document_id, sender_id, recipient_id, wrapped_key_recipient,
-      ephemeral_public_key_jwk, permission, status, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'read', 'active', ?)
+      ephemeral_public_key_jwk, permission, status, created_at, recipient_key_version
+    ) VALUES (?, ?, ?, ?, ?, ?, 'read', 'active', ?, ?)
   `).run(
     shareId,
     documentId,
@@ -174,7 +351,8 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
     recipient.id,
     wrappedKeyRecipient,
     JSON.stringify(ephemeralPublicKeyJwk),
-    now
+    now,
+    recipient.key_version
   );
 
   audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document_share', resourceId: shareId, status: 'success', details: { documentId, recipientId: recipient.id } });
@@ -182,6 +360,7 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
   res.status(201).json({
     shareId,
     recipientUsername: recipient.username,
+    recipientKeyVersion: recipient.key_version,
     createdAt: now,
   });
 });
@@ -197,7 +376,7 @@ sharingRouter.get('/shared-with-me', requireAuth, (req: AuthenticatedRequest, re
   const shares = db.prepare(`
     SELECT 
       s.id AS share_id, s.document_id, s.wrapped_key_recipient, s.ephemeral_public_key_jwk,
-      s.created_at AS shared_at,
+      s.recipient_key_version, s.created_at AS shared_at,
       u.username AS sender_username,
       d.name AS document_name, d.ciphertext_size, d.plaintext_size, d.mime_type, d.format_version, d.file_count
     FROM document_shares s
@@ -210,6 +389,7 @@ sharingRouter.get('/shared-with-me', requireAuth, (req: AuthenticatedRequest, re
     document_id: string;
     wrapped_key_recipient: string;
     ephemeral_public_key_jwk: string;
+    recipient_key_version: number;
     shared_at: number;
     sender_username: string;
     document_name: string;

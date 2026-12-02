@@ -26,6 +26,8 @@ export interface SharedDocumentItem {
   document_id: string;
   wrapped_key_recipient: string;
   ephemeralPublicKeyJwk: JsonWebKey;
+  /** Which of the recipient's sharing key versions this share is wrapped to. */
+  recipient_key_version: number;
   shared_at: number;
   sender_username: string;
   document_name: string;
@@ -49,6 +51,46 @@ export interface SharedByMeDocumentItem {
   mime_type: string;
   format_version: number;
   file_count: number;
+}
+
+export interface RetiredKeypair {
+  keyVersion: number;
+  publicKeyJwk: JsonWebKey;
+  encryptedPrivateKey: string;
+  createdAt: number;
+  retiredAt: number;
+}
+
+export interface RecoveryKitRecord {
+  wrappedKek: string;
+  kind: 'code' | 'shamir';
+  threshold: number | null;
+  shareCount: number | null;
+  createdAt: number;
+}
+
+export interface BinaryUploadMeta {
+  name: string;
+  plaintextSize: number;
+  formatVersion: 1 | 2 | 3;
+  fileCount: number;
+  mimeType?: string;
+  wrappedKeyOwner: string;
+}
+
+/** Error carrying the HTTP status, so callers can distinguish "not found" from failures. */
+export class ApiError extends Error {
+  constructor(message: string, public readonly status: number) {
+    super(message);
+    this.name = 'ApiError';
+  }
+}
+
+function base64UrlEncodeUtf8(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let bin = '';
+  for (const b of bytes) bin += String.fromCharCode(b);
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 export class ApiService {
@@ -120,7 +162,7 @@ export class ApiService {
       } catch {
         // Fall back to default
       }
-      throw new Error(errorMessage);
+      throw new ApiError(errorMessage, response.status);
     }
 
     // For file download blobs
@@ -204,6 +246,26 @@ export class ApiService {
     });
   }
 
+  /**
+   * Streams an .sbox Blob to the server as a raw binary body (no base64, no 50 MB JSON cap).
+   * The server hashes the ciphertext itself while writing it to disk.
+   */
+  async uploadDocumentBinary(sbox: Blob, meta: BinaryUploadMeta): Promise<{ id: string; name: string; ciphertextSize: number }> {
+    return this.request('/api/documents/upload', {
+      method: 'POST',
+      body: sbox,
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-SecureBox-Name': encodeURIComponent(meta.name),
+        'X-SecureBox-Wrapped-Key': base64UrlEncodeUtf8(meta.wrappedKeyOwner),
+        'X-SecureBox-Plaintext-Size': String(meta.plaintextSize),
+        'X-SecureBox-Format-Version': String(meta.formatVersion),
+        'X-SecureBox-File-Count': String(meta.fileCount),
+        'X-SecureBox-Mime': meta.mimeType || 'application/octet-stream',
+      },
+    });
+  }
+
   async downloadDocumentBlob(docId: string): Promise<Blob> {
     return this.request<Blob>(`/api/documents/${docId}/download`);
   }
@@ -220,7 +282,7 @@ export class ApiService {
   }
 
   // Sharing endpoints
-  async getRecipientPublicKey(username: string): Promise<{ userId: string; username: string; publicKeyJwk: JsonWebKey }> {
+  async getRecipientPublicKey(username: string): Promise<{ userId: string; username: string; publicKeyJwk: JsonWebKey; keyVersion: number }> {
     return this.request(`/api/sharing/public-key/${encodeURIComponent(username)}`);
   }
 
@@ -231,12 +293,70 @@ export class ApiService {
     });
   }
 
-  async getMyKeypair(): Promise<{ publicKeyJwk: JsonWebKey; encryptedPrivateKey: string } | null> {
+  /**
+   * Returns null only when the account genuinely has no keypair (404). Any other failure throws,
+   * so a transient error can never be mistaken for "no key yet" and trigger a fresh keypair.
+   */
+  async getMyKeypair(): Promise<{ publicKeyJwk: JsonWebKey; encryptedPrivateKey: string; keyVersion: number } | null> {
     try {
       return await this.request('/api/sharing/keypair');
-    } catch {
-      return null;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
     }
+  }
+
+  async getKeypairHistory(): Promise<{ keys: RetiredKeypair[] }> {
+    return this.request('/api/sharing/keypair/history');
+  }
+
+  async rotateSharingKeypair(payload: {
+    publicKeyJwk: JsonWebKey;
+    encryptedPrivateKey: string;
+    expectedKeyVersion: number;
+    rewrappedShares: Array<{ shareId: string; wrappedKeyRecipient: string; ephemeralPublicKeyJwk: JsonWebKey }>;
+  }): Promise<{ keyVersion: number; rewrappedShares: number }> {
+    return this.request('/api/sharing/keypair/rotate', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    });
+  }
+
+  async verifyPassword(password: string): Promise<boolean> {
+    try {
+      await this.request('/api/auth/verify-password', { method: 'POST', body: JSON.stringify({ password }) });
+      return true;
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 403) return false;
+      throw err;
+    }
+  }
+
+  // Recovery kit endpoints
+  async getRecoveryKit(): Promise<RecoveryKitRecord | null> {
+    try {
+      return await this.request('/api/recovery/kit');
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404) return null;
+      throw err;
+    }
+  }
+
+  async saveRecoveryKit(kit: { wrappedKek: string; kind: 'code' | 'shamir'; threshold?: number; shareCount?: number }): Promise<void> {
+    await this.request('/api/recovery/kit', { method: 'PUT', body: JSON.stringify(kit) });
+  }
+
+  async deleteRecoveryKit(): Promise<void> {
+    await this.request('/api/recovery/kit', { method: 'DELETE' });
+  }
+
+  async rekeyVault(payload: {
+    encryptedPrivateKey: string | null;
+    history: Array<{ keyVersion: number; encryptedPrivateKey: string }>;
+    documents: Array<{ id: string; wrappedKeyOwner: string }>;
+    recoveryKit: { wrappedKek: string; kind: 'code' | 'shamir'; threshold?: number; shareCount?: number } | null;
+  }): Promise<{ message: string }> {
+    return this.request('/api/recovery/rekey', { method: 'POST', body: JSON.stringify(payload) });
   }
 
   async shareDocument(payload: {
@@ -244,6 +364,8 @@ export class ApiService {
     recipientUsername: string;
     wrappedKeyRecipient: string;
     ephemeralPublicKeyJwk: JsonWebKey;
+    /** keyVersion returned by getRecipientPublicKey for the key that was wrapped to. */
+    recipientKeyVersion: number;
   }): Promise<{ shareId: string }> {
     return this.request('/api/sharing/share', {
       method: 'POST',

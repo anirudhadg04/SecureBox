@@ -4,15 +4,14 @@ import { api } from '../../services/api';
 import { Banner } from '../components/common/Banner';
 import { wrapKeyForRecipient, wrapOwnerKeyWithKek } from '../../core/crypto/sharingKeyUtils';
 import { parseKeyFromInput } from '../../core/crypto/keyUtils';
-import { computeSha256 } from '../../core/hashing/sha256';
 import { useAuth } from '../context/AuthContext';
-import { bytesToBase64 } from '../../core/encoding/base64';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface SendDecryptionKeyModalProps {
   documentName: string;
   keyHex: string;
   docId: string | null;
-  encryptedSboxBytes?: Uint8Array | null;
+  encryptedSbox?: Blob | null;
   plaintextSize?: number;
   formatVersion?: number;
   fileCount?: number;
@@ -25,7 +24,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
   documentName,
   keyHex,
   docId,
-  encryptedSboxBytes,
+  encryptedSbox,
   plaintextSize,
   formatVersion,
   fileCount,
@@ -38,12 +37,14 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
     userId: string;
     username: string;
     publicKeyJwk: JsonWebKey;
+    keyVersion: number;
   } | null>(null);
 
   const { user, masterKek } = useAuth();
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<boolean>(false);
+  const dialogRef = useModalA11y<HTMLDivElement>(onClose);
 
   // Look up recipient by username (verifying backend identity and public key)
   const handleLookupRecipient = async (e: React.FormEvent) => {
@@ -74,25 +75,20 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
 
       // Ensure document is persisted in the vault and uploaded to backend storage
       if (!activeDocId) {
-        if (!encryptedSboxBytes) {
+        if (!encryptedSbox) {
           throw new Error('Encrypted document data not found in memory. Please save document to vault first.');
         }
         if (!user || !masterKek) {
           throw new Error('Your vault keys are locked. Please unlock your vault with your password in My Vault first.');
         }
 
-        const b64 = bytesToBase64(encryptedSboxBytes);
-        const sha = await computeSha256(encryptedSboxBytes);
         const wrappedKeyOwner = await wrapOwnerKeyWithKek(keyHex.trim(), masterKek, user.id);
 
-        const uploadRes = await api.uploadDocument({
+        const uploadRes = await api.uploadDocumentBinary(encryptedSbox, {
           name: documentName,
-          ciphertextBase64: b64,
-          plaintextSize: typeof plaintextSize === 'number' ? plaintextSize : encryptedSboxBytes.length,
-          mimeType: 'application/octet-stream',
-          formatVersion: formatVersion || 1,
+          plaintextSize: typeof plaintextSize === 'number' ? plaintextSize : encryptedSbox.size,
+          formatVersion: formatVersion === 2 || formatVersion === 3 ? formatVersion : 1,
           fileCount: fileCount || 1,
-          sha256Ciphertext: sha,
           wrappedKeyOwner,
         });
 
@@ -120,6 +116,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
         recipientUsername: confirmedRecipient.username,
         wrappedKeyRecipient: wrappedKeyBase64,
         ephemeralPublicKeyJwk,
+        recipientKeyVersion: confirmedRecipient.keyVersion,
       });
 
       setSuccess(true);
@@ -135,7 +132,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
 
   return (
     <div className="modal-backdrop">
-      <div className="modal-card panel-card" role="dialog" aria-modal="true" aria-labelledby="send-key-title">
+      <div ref={dialogRef} className="modal-card panel-card" role="dialog" aria-modal="true" aria-labelledby="send-key-title">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Users size={20} aria-hidden="true" color="var(--border-focus)" />

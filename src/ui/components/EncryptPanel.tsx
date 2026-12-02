@@ -4,13 +4,12 @@ import { encryptDocument } from '../../core/crypto/service';
 import { encryptArchive } from '../../core/archive/archiveService';
 import { exportKeyBackup, exportKeyToHex } from '../../core/crypto/keyUtils';
 import { wrapOwnerKeyWithKek } from '../../core/crypto/sharingKeyUtils';
-import { computeSha256 } from '../../core/hashing/sha256';
 import { FileDropzone, formatFileSize } from './common/FileDropzone';
 import { Banner } from './common/Banner';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../../services/api';
 import { SendDecryptionKeyModal } from './SendDecryptionKeyModal';
-import { bytesToBase64 } from '../../core/encoding/base64';
+import { CHUNKED_THRESHOLD_BYTES, encryptFileChunked } from '../../core/envelope/chunkedEnvelope';
 
 interface EncryptPanelProps {
   onRequireRegister?: () => void;
@@ -30,8 +29,9 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
   const [copiedKey, setCopiedKey] = useState<boolean>(false);
   const [encryptedSummary, setEncryptedSummary] = useState<{ fileCount: number; totalSize: number } | null>(null);
 
-  // Stored raw sbox bytes for saving to vault
-  const [encryptedSboxBytes, setEncryptedSboxBytes] = useState<Uint8Array | null>(null);
+  // Encrypted .sbox artifact (kept as a Blob so large chunked outputs are never one buffer)
+  const [encryptedSbox, setEncryptedSbox] = useState<Blob | null>(null);
+  const [encryptedFormat, setEncryptedFormat] = useState<1 | 2 | 3>(1);
   const [savedDocId, setSavedDocId] = useState<string | null>(null);
   const [savedToVault, setSavedToVault] = useState<boolean>(false);
   const [savingToVault, setSavingToVault] = useState<boolean>(false);
@@ -74,7 +74,27 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
     setErrorMessage(null);
 
     try {
-      if (files.length === 1) {
+      if (files.length === 1 && files[0].size >= CHUNKED_THRESHOLD_BYTES) {
+        // Large single file: chunked envelope v3, read and encrypted slice by slice
+        const file = files[0];
+        const result = await encryptFileChunked(file, {
+          originalName: file.name,
+          mimeType: file.type || 'application/octet-stream',
+          size: file.size,
+        });
+
+        const hex = await exportKeyToHex(result.key);
+        const backup = await exportKeyBackup(result.key);
+
+        setEncryptedBlobUrl(URL.createObjectURL(result.sboxBlob));
+        setDownloadFilename(`${file.name}.sbox`);
+        setKeyHex(hex);
+        setKeyBackupJson(JSON.stringify(backup, null, 2));
+        setEncryptedSummary({ fileCount: 1, totalSize: file.size });
+        setEncryptedSbox(result.sboxBlob);
+        setEncryptedFormat(3);
+        setStatus('success');
+      } else if (files.length === 1) {
         // Single file encryption (Envelope v1)
         const file = files[0];
         const buffer = await file.arrayBuffer();
@@ -99,7 +119,8 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
         setKeyHex(hex);
         setKeyBackupJson(JSON.stringify(backup, null, 2));
         setEncryptedSummary({ fileCount: 1, totalSize: file.size });
-        setEncryptedSboxBytes(result.sboxBytes);
+        setEncryptedSbox(sboxBlob);
+        setEncryptedFormat(1);
         setStatus('success');
       } else {
         // Multi-file collection encryption (Envelope v2)
@@ -127,7 +148,8 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
         setKeyHex(hex);
         setKeyBackupJson(JSON.stringify(backup, null, 2));
         setEncryptedSummary({ fileCount: files.length, totalSize });
-        setEncryptedSboxBytes(result.sboxBytes);
+        setEncryptedSbox(sboxBlob);
+        setEncryptedFormat(2);
         setStatus('success');
       }
     } catch (err) {
@@ -162,25 +184,20 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
   };
 
   const handleSaveToVault = async () => {
-    if (!encryptedSboxBytes || !user || savedToVault || savingToVault) return;
+    if (!encryptedSbox || !user || savedToVault || savingToVault) return;
     if (!masterKek) {
       alert('Your vault keys are locked after a page reload. Please open My Vault and unlock with your password first.');
       return;
     }
     setSavingToVault(true);
     try {
-      const b64 = bytesToBase64(encryptedSboxBytes);
-      const sha = await computeSha256(encryptedSboxBytes);
       const wrappedKeyOwner = await wrapOwnerKeyWithKek(keyHex, masterKek, user.id);
 
-      const uploadRes = await api.uploadDocument({
+      const uploadRes = await api.uploadDocumentBinary(encryptedSbox, {
         name: downloadFilename.replace(/\.sbox$/i, ''),
-        ciphertextBase64: b64,
-        plaintextSize: encryptedSummary?.totalSize ?? encryptedSboxBytes.length,
-        mimeType: 'application/octet-stream',
-        formatVersion: files.length > 1 ? 2 : 1,
+        plaintextSize: encryptedSummary?.totalSize ?? encryptedSbox.size,
+        formatVersion: encryptedFormat,
         fileCount: encryptedSummary?.fileCount || 1,
-        sha256Ciphertext: sha,
         wrappedKeyOwner,
       });
 
@@ -208,7 +225,8 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
     setKeyBackupJson('');
     setCopiedKey(false);
     setEncryptedSummary(null);
-    setEncryptedSboxBytes(null);
+    setEncryptedSbox(null);
+    setEncryptedFormat(1);
     setSavedDocId(null);
     setSavedToVault(false);
     setSavingToVault(false);
@@ -513,9 +531,9 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
           documentName={downloadFilename.replace(/\.sbox$/i, '') || 'Document'}
           keyHex={keyHex}
           docId={savedDocId}
-          encryptedSboxBytes={encryptedSboxBytes}
-          plaintextSize={encryptedSummary?.totalSize ?? encryptedSboxBytes?.length ?? 0}
-          formatVersion={files.length > 1 ? 2 : 1}
+          encryptedSbox={encryptedSbox}
+          plaintextSize={encryptedSummary?.totalSize ?? encryptedSbox?.size ?? 0}
+          formatVersion={encryptedFormat}
           fileCount={encryptedSummary?.fileCount || 1}
           onDocSavedToVault={(id) => {
             setSavedDocId(id);

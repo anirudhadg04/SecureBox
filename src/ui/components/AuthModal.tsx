@@ -3,6 +3,7 @@ import { Lock, ArrowRight, ShieldCheck, KeyRound, Eye, EyeOff } from 'lucide-rea
 import { useAuth } from '../context/AuthContext';
 import { Banner } from './common/Banner';
 import { api } from '../../services/api';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface AuthModalProps {
   initialMode?: 'login' | 'register' | 'forgot';
@@ -10,6 +11,7 @@ interface AuthModalProps {
 }
 
 export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onClose }) => {
+  const dialogRef = useModalA11y<HTMLDivElement>(onClose);
   const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(initialMode);
   const [identifier, setIdentifier] = useState('');
   const [username, setUsername] = useState('');
@@ -91,7 +93,14 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onC
   };
 
   return (
-    <div className='auth-card panel-card' style={{ position: 'relative' }}>
+    <div
+      ref={dialogRef}
+      className='auth-card panel-card'
+      style={{ position: 'relative' }}
+      role={onClose ? 'dialog' : undefined}
+      aria-modal={onClose ? true : undefined}
+      aria-labelledby='auth-modal-title'
+    >
       {onClose && (
         <button
           type='button'
@@ -104,7 +113,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onC
         </button>
       )}
       <div className='panel-header' style={{ textAlign: 'center', marginTop: '8px' }}>
-        <h2 className='panel-title' style={{ fontSize: '1.4rem' }}>
+        <h2 id='auth-modal-title' className='panel-title' style={{ fontSize: '1.4rem' }}>
           {mode === 'login' && 'Sign in to SecureBox Vault'}
           {mode === 'register' && 'Create SecureBox Account'}
           {mode === 'forgot' && 'Account Recovery'}
