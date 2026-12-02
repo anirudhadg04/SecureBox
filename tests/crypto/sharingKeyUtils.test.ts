@@ -4,6 +4,12 @@ import {
   exportKeyToJwk,
   wrapKeyForRecipient,
   unwrapKeyAsRecipient,
+  deriveMasterKek,
+  wrapPrivateJwkWithKek,
+  unwrapPrivateJwkWithKek,
+  wrapOwnerKeyWithKek,
+  unwrapOwnerKeyWithKek,
+  isKekEnvelope,
 } from '../../src/core/crypto/sharingKeyUtils';
 
 describe('Recipient-Bound Asymmetric Key Sharing Engine (ECDH P-256 + HKDF + AES-GCM)', () => {
@@ -86,5 +92,35 @@ describe('Recipient-Bound Asymmetric Key Sharing Engine (ECDH P-256 + HKDF + AES
         tamperedContext
       )
     ).rejects.toThrow();
+  });
+
+  it('wraps and unwraps ECDH private JWK and owner AES key using client-derived KEK', async () => {
+    const userId = 'user-uuid-123';
+    const kek = await deriveMasterKek('StrongPassphrase!42', userId);
+    const wrongKek = await deriveMasterKek('WrongPassphrase!42', userId);
+    const otherUserKek = await deriveMasterKek('StrongPassphrase!42', 'user-uuid-999');
+
+    const pair = await generateSharingKeyPair();
+    const privateJwk = await exportKeyToJwk(pair.privateKey);
+
+    const wrappedPriv = await wrapPrivateJwkWithKek(privateJwk, kek, userId);
+    expect(isKekEnvelope(wrappedPriv)).toBe(true);
+    expect(wrappedPriv).not.toContain(privateJwk.d!);
+
+    const unwrappedPriv = await unwrapPrivateJwkWithKek(wrappedPriv, kek, userId);
+    expect(unwrappedPriv.d).toBe(privateJwk.d);
+
+    await expect(unwrapPrivateJwkWithKek(wrappedPriv, wrongKek, userId)).rejects.toThrow();
+    await expect(unwrapPrivateJwkWithKek(wrappedPriv, otherUserKek, 'user-uuid-999')).rejects.toThrow();
+
+    const docKeyHex = '4f9a12c8b73e65d0a1b2c3d4e5f678904f9a12c8b73e65d0a1b2c3d4e5f67890';
+    const wrappedOwner = await wrapOwnerKeyWithKek(docKeyHex, kek, userId);
+    expect(isKekEnvelope(wrappedOwner)).toBe(true);
+    expect(wrappedOwner).not.toContain(docKeyHex);
+
+    const unwrappedOwner = await unwrapOwnerKeyWithKek(wrappedOwner, kek, userId);
+    expect(unwrappedOwner).toBe(docKeyHex);
+
+    await expect(unwrapOwnerKeyWithKek(wrappedOwner, wrongKek, userId)).rejects.toThrow();
   });
 });

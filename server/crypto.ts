@@ -61,3 +61,36 @@ export function generateSecureToken(): string {
 export function generateUuid(): string {
   return crypto.randomUUID();
 }
+
+/**
+ * Validates that a client-submitted key payload conforms to the Stage-1
+ * AES-256-GCM KEK envelope structure: { v: 1, alg: 'AES-256-GCM', iv: 12B b64, ct: >=16B b64 }.
+ */
+export function isValidKekEnvelopePayload(payload: unknown): payload is string {
+  if (typeof payload !== 'string' || payload.length > 16384) {
+    return false;
+  }
+  try {
+    const parsed = JSON.parse(payload);
+    if (
+      !parsed ||
+      typeof parsed !== 'object' ||
+      parsed.v !== 1 ||
+      parsed.alg !== 'AES-256-GCM' ||
+      typeof parsed.iv !== 'string' ||
+      typeof parsed.ct !== 'string'
+    ) {
+      return false;
+    }
+    // Buffer.from silently skips non-base64 characters, so enforce canonical base64 first.
+    const strictB64 = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
+    if (!strictB64.test(parsed.iv) || !strictB64.test(parsed.ct)) {
+      return false;
+    }
+    const ivBuf = Buffer.from(parsed.iv, 'base64');
+    const ctBuf = Buffer.from(parsed.ct, 'base64');
+    return ivBuf.length === 12 && ctBuf.length >= 16;
+  } catch {
+    return false;
+  }
+}

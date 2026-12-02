@@ -3,6 +3,7 @@ import { Lock, Download, Copy, Check, ShieldAlert, RotateCcw, X, File as FileIco
 import { encryptDocument } from '../../core/crypto/service';
 import { encryptArchive } from '../../core/archive/archiveService';
 import { exportKeyBackup, exportKeyToHex } from '../../core/crypto/keyUtils';
+import { wrapOwnerKeyWithKek } from '../../core/crypto/sharingKeyUtils';
 import { computeSha256 } from '../../core/hashing/sha256';
 import { FileDropzone, formatFileSize } from './common/FileDropzone';
 import { Banner } from './common/Banner';
@@ -35,7 +36,7 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
   const [savingToVault, setSavingToVault] = useState<boolean>(false);
   const [showSendKeyModal, setShowSendKeyModal] = useState<boolean>(false);
 
-  const { user, sessionEpoch } = useAuth();
+  const { user, sessionEpoch, masterKek } = useAuth();
 
   // SEC-06: Revoke object URL on component unmount and when URL changes
   useEffect(() => {
@@ -161,6 +162,10 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
 
   const handleSaveToVault = async () => {
     if (!encryptedSboxBytes || !user || savedToVault || savingToVault) return;
+    if (!masterKek) {
+      alert('Your vault keys are locked after a page reload. Please open My Vault and unlock with your password first.');
+      return;
+    }
     setSavingToVault(true);
     try {
       let binary = '';
@@ -169,6 +174,7 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
       }
       const b64 = btoa(binary);
       const sha = await computeSha256(encryptedSboxBytes);
+      const wrappedKeyOwner = await wrapOwnerKeyWithKek(keyHex, masterKek, user.id);
 
       const uploadRes = await api.uploadDocument({
         name: downloadFilename.replace(/\.sbox$/i, ''),
@@ -178,7 +184,7 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
         formatVersion: files.length > 1 ? 2 : 1,
         fileCount: encryptedSummary?.fileCount || 1,
         sha256Ciphertext: sha,
-        wrappedKeyOwner: keyHex,
+        wrappedKeyOwner,
       });
 
       setSavedDocId(uploadRes.id);

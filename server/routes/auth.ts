@@ -292,7 +292,11 @@ authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest
     });
     update();
 
-    res.json({ message: 'Password has been reset successfully. Please log in with your new password.' });
+    res.json({
+      message: 'Password has been reset successfully. Please log in with your new password.',
+      zeroKnowledgeWarning:
+        'Zero-knowledge notice: Keys wrapped with your previous password cannot be decrypted with the new password unless you have a recovery backup.',
+    });
   } catch {
     res.status(500).json({ error: 'Failed to reset password.' });
   }
