@@ -93,7 +93,9 @@ export class ApiService {
         signal,
       });
     } catch (err: unknown) {
-      if (err instanceof Error && err.name === 'AbortError') {
+      // Match on name/signal rather than `instanceof Error`: a DOMException from another realm
+      // (iframe, polyfill, test DOM) is not an instance of this realm's Error.
+      if ((err as { name?: unknown } | null)?.name === 'AbortError' || signal.aborted) {
         throw new Error('Request cancelled');
       }
       throw err;
