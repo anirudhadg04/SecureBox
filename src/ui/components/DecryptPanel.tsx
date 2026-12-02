@@ -1,6 +1,6 @@
 import React, { useRef, useState, useEffect } from 'react';
 import { Unlock, Download, RotateCcw, KeyRound, Upload, FileText, CheckCircle2 } from 'lucide-react';
-import { decryptAnyDocument, DecryptAnyResult } from '../../core/crypto/service';
+import { decryptAnyBlob, DecryptAnyResult } from '../../core/crypto/service';
 import { parseKeyFromInput } from '../../core/crypto/keyUtils';
 import { FileDropzone, formatFileSize } from './common/FileDropzone';
 import { Banner } from './common/Banner';
@@ -57,12 +57,8 @@ export const DecryptPanel: React.FC<DecryptPanelProps> = ({ searchFilter = '' })
       // 1. Parse and import key
       const key = await parseKeyFromInput(keyInput);
 
-      // 2. Read .sbox file bytes
-      const buffer = await file.arrayBuffer();
-      const sboxBytes = new Uint8Array(buffer);
-
-      // 3. Authenticated decryption (handles both single-file v1 and archive v2)
-      const result = await decryptAnyDocument(sboxBytes, key);
+      // 2. Authenticated decryption (single-file v1, archive v2, or chunked v3 read slice by slice)
+      const result = await decryptAnyBlob(file, key);
 
       // 4. Create object URL for download (revoke previous if any)
       const url = URL.createObjectURL(result.downloadBlob);

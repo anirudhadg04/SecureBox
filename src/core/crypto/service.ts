@@ -6,6 +6,7 @@ import { unpackEnvelope } from '../envelope/unpack';
 import { decryptBytes, encryptBytes, generateAesKey, generateNonce } from './aesGcm';
 import { DecryptedPayload, SboxMetadata } from './types';
 import { MetadataSizeMismatchError } from '../envelope/errors';
+import { decryptFileChunked, detectBlobEnvelopeVersion, FORMAT_VERSION_3 } from '../envelope/chunkedEnvelope';
 
 export interface EncryptFileResult {
   /** Serialized .sbox file bytes containing header, metadata, nonce, and ciphertext+tag */
@@ -19,7 +20,8 @@ export interface EncryptFileResult {
 export type DecryptAnyResult =
   | {
       type: 'single';
-      plaintext: Uint8Array;
+      /** Present for in-memory (v1) decryption; omitted for chunked v3, use downloadBlob. */
+      plaintext?: Uint8Array;
       metadata: SboxMetadata;
       downloadBlob: Blob;
       downloadFilename: string;
@@ -143,4 +145,23 @@ export async function decryptAnyDocument(
     downloadBlob: restored.zipBlob,
     downloadFilename: restored.zipFilename,
   };
+}
+
+/**
+ * Blob-based decryption router. Chunked v3 envelopes are decrypted slice by slice so a large
+ * file never needs to be loaded into memory whole; v1/v2 fall back to the in-memory path.
+ */
+export async function decryptAnyBlob(source: Blob, key: CryptoKey): Promise<DecryptAnyResult> {
+  const version = await detectBlobEnvelopeVersion(source);
+  if (version === FORMAT_VERSION_3) {
+    const { plaintextBlob, metadata } = await decryptFileChunked(source, key);
+    return {
+      type: 'single',
+      // Large chunked files are exposed as a Blob only; materializing them defeats the point.
+      metadata,
+      downloadBlob: plaintextBlob,
+      downloadFilename: metadata.originalName,
+    };
+  }
+  return decryptAnyDocument(new Uint8Array(await source.arrayBuffer()), key);
 }

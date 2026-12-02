@@ -8,6 +8,7 @@ import { sessionMiddleware } from './middleware';
 import { authRouter } from './routes/auth';
 import { documentsRouter } from './routes/documents';
 import { sharingRouter } from './routes/sharing';
+import { recoveryRouter } from './routes/recovery';
 
 dotenv.config();
 
@@ -53,6 +54,7 @@ export function createApp(): express.Express {
   app.use('/api/auth', authRouter);
   app.use('/api/documents', documentsRouter);
   app.use('/api/sharing', sharingRouter);
+  app.use('/api/recovery', recoveryRouter);
 
   // Health check
   app.get('/api/health', (_req: Request, res: Response) => {

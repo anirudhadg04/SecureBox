@@ -126,5 +126,40 @@ export function initSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_shares_recipient ON document_shares(recipient_id);
     CREATE INDEX IF NOT EXISTS idx_shares_document ON document_shares(document_id);
     CREATE INDEX IF NOT EXISTS idx_audit_created ON audit_logs(created_at);
+
+    -- Stage 4: retired sharing keypairs, kept (still KEK-encrypted) so shares wrapped to an
+    -- older public key remain decryptable after rotation.
+    CREATE TABLE IF NOT EXISTS user_keypair_history (
+      user_id TEXT NOT NULL,
+      key_version INTEGER NOT NULL,
+      public_key_jwk TEXT NOT NULL,
+      encrypted_private_key TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      retired_at INTEGER NOT NULL,
+      PRIMARY KEY (user_id, key_version),
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+
+    -- Stage 4: offline recovery kit. wrapped_kek is the vault KEK sealed under a client-held
+    -- recovery secret; the server never sees the secret or the KEK.
+    CREATE TABLE IF NOT EXISTS recovery_kits (
+      user_id TEXT PRIMARY KEY,
+      wrapped_kek TEXT NOT NULL,
+      kind TEXT NOT NULL CHECK (kind IN ('code', 'shamir')),
+      threshold INTEGER,
+      share_count INTEGER,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
   `);
+
+  migrateAddColumn(db, 'document_shares', 'recipient_key_version', 'INTEGER NOT NULL DEFAULT 1');
+}
+
+/** Idempotent ALTER TABLE ADD COLUMN for databases created before a column existed. */
+function migrateAddColumn(db: Database.Database, table: string, column: string, definition: string): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+  }
 }

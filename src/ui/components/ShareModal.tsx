@@ -4,6 +4,7 @@ import { api, VaultDocument } from '../../services/api';
 import { Banner } from '../components/common/Banner';
 import { wrapKeyForRecipient } from '../../core/crypto/sharingKeyUtils';
 import { parseKeyFromInput } from '../../core/crypto/keyUtils';
+import { useModalA11y } from '../hooks/useModalA11y';
 
 interface ShareModalProps {
   document: VaultDocument;
@@ -14,11 +15,12 @@ interface ShareModalProps {
 export const ShareModal: React.FC<ShareModalProps> = ({ document: doc, onClose, onShareCreated }) => {
   const [recipientUsername, setRecipientUsername] = useState('');
   const [documentKeyHex, setDocumentKeyHex] = useState('');
-  const [confirmedRecipient, setConfirmedRecipient] = useState<{ userId: string; username: string; publicKeyJwk: JsonWebKey } | null>(null);
+  const [confirmedRecipient, setConfirmedRecipient] = useState<{ userId: string; username: string; publicKeyJwk: JsonWebKey; keyVersion: number } | null>(null);
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<boolean>(false);
+  const dialogRef = useModalA11y<HTMLDivElement>(onClose);
 
   // Step 1: Look up recipient
   const handleLookupRecipient = async (e: React.FormEvent) => {
@@ -66,6 +68,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({ document: doc, onClose, 
         recipientUsername: confirmedRecipient.username,
         wrappedKeyRecipient: wrappedKeyBase64,
         ephemeralPublicKeyJwk,
+        recipientKeyVersion: confirmedRecipient.keyVersion,
       });
 
       setSuccess(true);
@@ -80,7 +83,7 @@ export const ShareModal: React.FC<ShareModalProps> = ({ document: doc, onClose, 
 
   return (
     <div className="modal-backdrop">
-      <div className="modal-card panel-card" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
+      <div ref={dialogRef} className="modal-card panel-card" role="dialog" aria-modal="true" aria-labelledby="share-modal-title">
         <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '16px' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
             <Share2 size={20} aria-hidden="true" />
