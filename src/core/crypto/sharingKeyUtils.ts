@@ -1,3 +1,4 @@
+import { base64ToBytes, bytesToBase64 } from '../encoding/base64';
 /**
  * Web Crypto API utilities for recipient-bound document key sharing.
  * Uses standard ECDH with NIST P-256 curve, HKDF-SHA256, and AES-256-GCM.
@@ -133,7 +134,7 @@ export async function wrapKeyForRecipient(
   combined.set(new Uint8Array(encryptedKey), nonce.length);
 
   const ephemeralPublicKeyJwk = await exportKeyToJwk(ephemeralKeyPair.publicKey);
-  const wrappedKeyBase64 = btoa(String.fromCharCode(...combined));
+  const wrappedKeyBase64 = bytesToBase64(combined);
 
   return {
     ephemeralPublicKeyJwk,
@@ -222,23 +223,6 @@ export interface KekEnvelope {
   ct: string;
 }
 
-function bytesToBase64(bytes: Uint8Array): string {
-  let binary = '';
-  const chunkSize = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunkSize) {
-    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
-  }
-  return btoa(binary);
-}
-
-function base64ToBytes(base64: string): Uint8Array {
-  const binaryString = atob(base64);
-  const bytes = new Uint8Array(binaryString.length);
-  for (let i = 0; i < binaryString.length; i++) {
-    bytes[i] = binaryString.charCodeAt(i);
-  }
-  return bytes;
-}
 
 /**
  * Derives a non-extractable 256-bit AES-GCM Master Key Encryption Key (KEK)

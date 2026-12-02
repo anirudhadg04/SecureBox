@@ -10,6 +10,7 @@ import { Banner } from './common/Banner';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../../services/api';
 import { SendDecryptionKeyModal } from './SendDecryptionKeyModal';
+import { bytesToBase64 } from '../../core/encoding/base64';
 
 interface EncryptPanelProps {
   onRequireRegister?: () => void;
@@ -168,18 +169,14 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
     }
     setSavingToVault(true);
     try {
-      let binary = '';
-      for (let i = 0; i < encryptedSboxBytes.length; i++) {
-        binary += String.fromCharCode(encryptedSboxBytes[i]);
-      }
-      const b64 = btoa(binary);
+      const b64 = bytesToBase64(encryptedSboxBytes);
       const sha = await computeSha256(encryptedSboxBytes);
       const wrappedKeyOwner = await wrapOwnerKeyWithKek(keyHex, masterKek, user.id);
 
       const uploadRes = await api.uploadDocument({
         name: downloadFilename.replace(/\.sbox$/i, ''),
         ciphertextBase64: b64,
-        plaintextSize: encryptedSummary?.totalSize || encryptedSboxBytes.length,
+        plaintextSize: encryptedSummary?.totalSize ?? encryptedSboxBytes.length,
         mimeType: 'application/octet-stream',
         formatVersion: files.length > 1 ? 2 : 1,
         fileCount: encryptedSummary?.fileCount || 1,
@@ -517,7 +514,7 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
           keyHex={keyHex}
           docId={savedDocId}
           encryptedSboxBytes={encryptedSboxBytes}
-          plaintextSize={encryptedSummary?.totalSize || encryptedSboxBytes?.length || 0}
+          plaintextSize={encryptedSummary?.totalSize ?? encryptedSboxBytes?.length ?? 0}
           formatVersion={files.length > 1 ? 2 : 1}
           fileCount={encryptedSummary?.fileCount || 1}
           onDocSavedToVault={(id) => {

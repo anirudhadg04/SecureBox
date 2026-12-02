@@ -6,6 +6,7 @@ import { wrapKeyForRecipient, wrapOwnerKeyWithKek } from '../../core/crypto/shar
 import { parseKeyFromInput } from '../../core/crypto/keyUtils';
 import { computeSha256 } from '../../core/hashing/sha256';
 import { useAuth } from '../context/AuthContext';
+import { bytesToBase64 } from '../../core/encoding/base64';
 
 interface SendDecryptionKeyModalProps {
   documentName: string;
@@ -80,18 +81,14 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
           throw new Error('Your vault keys are locked. Please unlock your vault with your password in My Vault first.');
         }
 
-        let binary = '';
-        for (let i = 0; i < encryptedSboxBytes.length; i++) {
-          binary += String.fromCharCode(encryptedSboxBytes[i]);
-        }
-        const b64 = btoa(binary);
+        const b64 = bytesToBase64(encryptedSboxBytes);
         const sha = await computeSha256(encryptedSboxBytes);
         const wrappedKeyOwner = await wrapOwnerKeyWithKek(keyHex.trim(), masterKek, user.id);
 
         const uploadRes = await api.uploadDocument({
           name: documentName,
           ciphertextBase64: b64,
-          plaintextSize: plaintextSize || encryptedSboxBytes.length,
+          plaintextSize: typeof plaintextSize === 'number' ? plaintextSize : encryptedSboxBytes.length,
           mimeType: 'application/octet-stream',
           formatVersion: formatVersion || 1,
           fileCount: fileCount || 1,
