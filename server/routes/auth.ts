@@ -26,9 +26,10 @@ export function isDevResetPreviewEnabled(): boolean {
 // Helper to set session cookie
 function setSessionCookie(res: Response, token: string): void {
   const isProduction = process.env.NODE_ENV === 'production';
+  const secure = process.env.COOKIE_SECURE !== undefined ? process.env.COOKIE_SECURE === 'true' : isProduction;
   res.cookie(SESSION_COOKIE_NAME, token, {
     httpOnly: true,
-    secure: isProduction,
+    secure,
     sameSite: 'strict',
     maxAge: SESSION_MAX_AGE_MS,
     path: '/',
