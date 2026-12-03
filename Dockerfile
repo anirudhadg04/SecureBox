@@ -4,12 +4,8 @@
 FROM node:22-bookworm-slim AS builder
 WORKDIR /app
 
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 make g++ \
-  && rm -rf /var/lib/apt/lists/*
-
 COPY package.json package-lock.json ./
-RUN npm ci
+RUN npm ci --ignore-scripts --fetch-retries=5 && npm rebuild esbuild
 
 COPY tsconfig.json vite.config.ts vitest.config.ts index.html ./
 COPY src ./src
@@ -27,7 +23,7 @@ RUN apt-get update \
   && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./
-RUN npm ci --omit=dev && npm cache clean --force
+RUN npm ci --fetch-retries=5 --omit=dev && npm cache clean --force
 
 # --- Stage 3: Minimal non-root runtime image ---
 FROM node:22-bookworm-slim AS runtime
