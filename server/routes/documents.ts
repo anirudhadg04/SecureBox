@@ -19,6 +19,22 @@ function getStorageDir(): string {
 }
 
 /**
+ * Resolves a stored document path across OS/container boundaries (e.g. Windows
+ * backslashes or a relocated VAULT_STORAGE_DIR).
+ */
+export function resolveStoragePath(storedPath: string): string {
+  const normalized = storedPath.replace(/\\/g, '/');
+  const relocated = path.join(getStorageDir(), path.posix.basename(normalized));
+  if (fs.existsSync(relocated)) {
+    return relocated;
+  }
+  if (fs.existsSync(normalized)) {
+    return normalized;
+  }
+  return normalized;
+}
+
+/**
  * GET /api/documents
  * Lists all documents belonging to the authenticated user.
  */
@@ -138,7 +154,7 @@ documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, 
     mimeType || 'application/octet-stream',
     [1, 2, 3].includes(formatVersion) ? formatVersion : 1,
     fileCount,
-    filePath,
+    filePath.replace(/\\/g, '/'),
     sha256Ciphertext || '',
     wrappedKeyOwner,
     now,
@@ -297,7 +313,7 @@ documentsRouter.post('/upload', requireAuth, requireCsrf, async (req: Authentica
           id, owner_id, name, ciphertext_size, plaintext_size, mime_type, format_version,
           file_count, storage_path, sha256_ciphertext, wrapped_key_owner, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(docId, userId, name, received, plaintextSize, mimeType, formatVersion, fileCount, finalPath, hash.digest('hex'), wrappedKeyOwner, now, now);
+      `).run(docId, userId, name, received, plaintextSize, mimeType, formatVersion, fileCount, finalPath.replace(/\\/g, '/'), hash.digest('hex'), wrappedKeyOwner, now, now);
       return true;
     })();
     if (!committed) {
@@ -354,7 +370,8 @@ documentsRouter.get('/:id/download', requireAuth, (req: AuthenticatedRequest, re
     return;
   }
 
-  if (!fs.existsSync(doc.storage_path)) {
+  const resolvedPath = resolveStoragePath(doc.storage_path);
+  if (!fs.existsSync(resolvedPath)) {
     audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'failure', details: { reason: 'artifact_missing' } });
     res.status(404).json({ error: 'Stored document artifact is missing on server.' });
     return;
@@ -363,7 +380,7 @@ documentsRouter.get('/:id/download', requireAuth, (req: AuthenticatedRequest, re
   audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'success', details: { access: doc.owner_id === userId ? 'owner' : 'share_recipient' } });
   res.setHeader('Content-Type', 'application/octet-stream');
   res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(doc.name)}.sbox"`);
-  const stream = fs.createReadStream(doc.storage_path);
+  const stream = fs.createReadStream(resolvedPath);
   stream.pipe(res);
 });
 
@@ -419,9 +436,10 @@ documentsRouter.delete('/:id', requireAuth, requireCsrf, (req: AuthenticatedRequ
   }
 
   // Remove file from disk
-  if (fs.existsSync(doc.storage_path)) {
+  const resolvedPath = resolveStoragePath(doc.storage_path);
+  if (fs.existsSync(resolvedPath)) {
     try {
-      fs.unlinkSync(doc.storage_path);
+      fs.unlinkSync(resolvedPath);
     } catch {
       // Continue to remove DB entry even if disk file error
     }
