@@ -3,7 +3,7 @@ import cookieParser from 'cookie-parser';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { getDatabase } from './db';
+import { closeDatabase, getDatabase } from './db';
 import { sessionMiddleware } from './middleware';
 import { authRouter } from './routes/auth';
 import { documentsRouter } from './routes/documents';
@@ -17,6 +17,14 @@ const serverDir = path.dirname(fileURLToPath(import.meta.url));
 
 export function createApp(): express.Express {
   const app = express();
+
+  // Respect reverse proxy headers (X-Forwarded-For / X-Forwarded-Proto) in production
+  if (process.env.TRUST_PROXY !== undefined) {
+    const hops = Number(process.env.TRUST_PROXY);
+    app.set('trust proxy', Number.isNaN(hops) ? process.env.TRUST_PROXY === 'true' : hops);
+  } else if (process.env.NODE_ENV === 'production') {
+    app.set('trust proxy', 1);
+  }
 
   // Initialize DB schema
   getDatabase();
@@ -83,9 +91,20 @@ export function createApp(): express.Express {
 }
 
 if (process.env.NODE_ENV !== 'test') {
-  const port = process.env.PORT || 3001;
+  const port = Number(process.env.PORT) || 3001;
+  const host = process.env.HOST || '0.0.0.0';
   const app = createApp();
-  app.listen(port, () => {
-    console.log('[SecureBox] Server running on port ' + port + '');
+  const server = app.listen(port, host, () => {
+    console.log(`[SecureBox] Server running on ${host}:${port}`);
   });
+
+  const shutdown = (signal: string) => {
+    console.log(`[SecureBox] Received ${signal}, shutting down cleanly...`);
+    server.close(() => {
+      closeDatabase();
+      process.exit(0);
+    });
+  };
+  process.on('SIGINT', () => shutdown('SIGINT'));
+  process.on('SIGTERM', () => shutdown('SIGTERM'));
 }

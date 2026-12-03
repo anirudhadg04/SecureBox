@@ -132,5 +132,26 @@ Runs all **24 test files (233 tests)** across AES-GCM cryptography, `.sbox` v1/v
 ### Production Build
 ```bash
 npm run build
+NODE_ENV=production npm start
 ```
-Compiles TypeScript and outputs the production frontend bundle to `dist/`.
+Compiles TypeScript, outputs the production frontend bundle to `dist/`, and serves the full application on port `3001`.
+
+### Docker Deployment
+A multi-stage `Dockerfile` and `docker-compose.yml` are included for single-container production deployments (runs as a non-root `node` user with persistent `/app/data` storage and an `/api/health` healthcheck):
+
+```bash
+# Build and start with Docker Compose
+docker compose up -d --build
+```
+
+Or build and run directly with Docker:
+```bash
+docker build -t securebox:latest .
+docker run -d \
+  --name securebox \
+  -p 3001:3001 \
+  -v securebox_data:/app/data \
+  securebox:latest
+```
+
+> **HTTPS Required in Production:** `NODE_ENV=production` enables `Secure` session cookies, and browser `window.crypto.subtle` requires a secure context (`https://` or `localhost`). Place SecureBox behind an HTTPS reverse proxy (Nginx, Caddy, Cloudflare, etc.). Set `COOKIE_SECURE=false` only if testing temporarily over plain HTTP on a non-localhost LAN IP.
