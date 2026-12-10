@@ -22,5 +22,12 @@ services:
       # Secure cookies work on http://localhost. Set COOKIE_SECURE=false ONLY when testing over plain HTTP on a LAN IP.
       # Behind an HTTPS reverse proxy (Nginx, Caddy, Cloudflare, etc.), keep true.
       COOKIE_SECURE: "true"
+    # A Docker-managed volume, not a bind mount of ./data: SQLite (WAL) locking is unreliable across
+    # the Docker Desktop host share, and host-side processes (dev server, tests) must never write to
+    # the container's live database. Back up with:
+    #   docker run --rm -v securebox_data:/data -v "$PWD":/backup alpine tar czf /backup/securebox-data.tgz -C /data .
     volumes:
-      - ./data:/app/data
+      - securebox_data:/app/data
+
+volumes:
+  securebox_data:

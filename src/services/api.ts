@@ -67,6 +67,8 @@ export interface RecoveryKitRecord {
   threshold: number | null;
   shareCount: number | null;
   createdAt: number;
+  /** False until the user confirms they stored the code; an unconfirmed kit is not relied on. */
+  confirmed: boolean;
 }
 
 export interface BinaryUploadMeta {
@@ -342,8 +344,22 @@ export class ApiService {
     }
   }
 
-  async saveRecoveryKit(kit: { wrappedKek: string; kind: 'code' | 'shamir'; threshold?: number; shareCount?: number }): Promise<void> {
-    await this.request('/api/recovery/kit', { method: 'PUT', body: JSON.stringify(kit) });
+  /** Returns false only when `ifAbsent` is set and the server already has a kit (409). */
+  async saveRecoveryKit(
+    kit: { wrappedKek: string; kind: 'code' | 'shamir'; threshold?: number; shareCount?: number },
+    options: { ifAbsent?: boolean } = {}
+  ): Promise<boolean> {
+    try {
+      await this.request('/api/recovery/kit', { method: 'PUT', body: JSON.stringify({ ...kit, ifAbsent: options.ifAbsent === true }) });
+      return true;
+    } catch (err) {
+      if (options.ifAbsent && err instanceof ApiError && err.status === 409) return false;
+      throw err;
+    }
+  }
+
+  async confirmRecoveryKit(wrappedKek: string): Promise<void> {
+    await this.request('/api/recovery/kit/confirm', { method: 'POST', body: JSON.stringify({ wrappedKek }) });
   }
 
   async deleteRecoveryKit(): Promise<void> {
@@ -351,12 +367,19 @@ export class ApiService {
   }
 
   async rekeyVault(payload: {
+    /** Current account password; the server refuses the re-key without it. */
+    password: string;
     encryptedPrivateKey: string | null;
     history: Array<{ keyVersion: number; encryptedPrivateKey: string }>;
     documents: Array<{ id: string; wrappedKeyOwner: string }>;
     recoveryKit: { wrappedKek: string; kind: 'code' | 'shamir'; threshold?: number; shareCount?: number } | null;
   }): Promise<{ message: string }> {
     return this.request('/api/recovery/rekey', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
+  /** Deletes every document and key in the caller's vault. Last resort; see /api/recovery/reset-vault. */
+  async resetVault(password: string, confirm: string): Promise<{ documents: number }> {
+    return this.request('/api/recovery/reset-vault', { method: 'POST', body: JSON.stringify({ password, confirm }) });
   }
 
   async shareDocument(payload: {

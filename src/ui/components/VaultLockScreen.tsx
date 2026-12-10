@@ -1,58 +1,110 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Lock, LifeBuoy, ArrowLeft, Eye, EyeOff, X } from 'lucide-react';
-import { useAuth, VaultUnlockError } from '../context/AuthContext';
+import { Lock, LifeBuoy, ArrowLeft, Eye, EyeOff, X, History, TriangleAlert } from 'lucide-react';
+import { useAuth, VaultUnlockError, RESET_VAULT_CONFIRMATION } from '../context/AuthContext';
 import { api } from '../../services/api';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { combineRecoveryShares, parseRecoveryCode } from '../../core/recovery/recoveryKit';
 
-type Step = 'unlock' | 'recover';
+/**
+ * unlock:   the normal case, one password field.
+ * recover:  password is right but the vault predates a reset, and a recovery code exists.
+ * previous: unlock with the pre-reset password; the vault is then moved to the current password.
+ * reset:    nothing can open the vault any more; offer to delete it and start an empty one.
+ */
+type Step = 'unlock' | 'recover' | 'previous' | 'reset';
+
+const ICONS: Record<Step, React.ReactNode> = {
+  unlock: <Lock size={26} />,
+  recover: <LifeBuoy size={26} />,
+  previous: <History size={26} />,
+  reset: <TriangleAlert size={26} />,
+};
 
 /**
  * The only thing shown while the vault is locked: one password field.
  *
- * Recovery appears only when it is actually needed, i.e. the password is the correct account
+ * The other steps appear only when actually needed, i.e. the password is the correct account
  * password but the vault is still sealed under an older one (after an email reset). The password
- * typed in the first step is reused so the user only has to paste the recovery code.
+ * typed in the first step is reused, so later steps only ask for what is missing.
  */
 export const VaultLockScreen: React.FC<{ compact?: boolean }> = ({ compact = false }) => {
-  const { user, unlockVault, recoverVault, vaultLockReason } = useAuth();
+  const { user, unlockVault, recoverVault, migrateFromPreviousPassword, startFreshVault, vaultLockReason } = useAuth();
   const [step, setStep] = useState<Step>(vaultLockReason === 'password_mismatch' ? 'recover' : 'unlock');
   const [password, setPassword] = useState('');
+  const [previousPassword, setPreviousPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [secret, setSecret] = useState('');
   const [useShares, setUseShares] = useState(false);
+  const [confirmText, setConfirmText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [hasKit, setHasKit] = useState<boolean | undefined>(undefined);
-  /** Account password confirmed in the unlock step, carried into recovery so it is not asked twice. */
+  const [docCount, setDocCount] = useState<number | null>(null);
+  /** Account password confirmed in the unlock step, carried forward so it is not asked twice. */
   const confirmedPassword = useRef<string | null>(null);
-  const ids = { pw: useId(), secret: useId(), err: useId() };
+  const ids = { pw: useId(), prev: useId(), secret: useId(), confirm: useId(), err: useId() };
   const firstField = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
 
+  // Is there a recovery code to ask for? If not, go straight to the previous-password option.
   useEffect(() => {
-    if (step !== 'recover') return;
+    if (step !== 'recover' || hasKit !== undefined) return;
     let alive = true;
     api
       .getRecoveryKit()
-      .then((kit) => alive && setHasKit(Boolean(kit)))
+      .then((kit) => {
+        if (!alive) return;
+        setHasKit(Boolean(kit));
+        if (!kit) setStep('previous');
+      })
       .catch(() => alive && setHasKit(true));
     return () => {
       alive = false;
     };
+  }, [step, hasKit]);
+
+  useEffect(() => {
+    if (step !== 'reset') return;
+    api
+      .listDocuments()
+      .then((r) => setDocCount(r.documents.length))
+      .catch(() => setDocCount(null));
   }, [step]);
 
   useEffect(() => {
     firstField.current?.focus();
-  }, [step, useShares, hasKit]);
+  }, [step, useShares]);
 
   // Never keep a typed password around longer than this screen.
   useEffect(() => () => void (confirmedPassword.current = null), []);
 
-  const goBack = () => {
-    confirmedPassword.current = null;
-    setStep('unlock');
-    setSecret('');
+  const go = (next: Step) => {
+    setStep(next);
     setError(null);
+    setSecret('');
+    setPreviousPassword('');
+    setConfirmText('');
+  };
+
+  const startOver = () => {
+    confirmedPassword.current = null;
+    setPassword('');
+    go('unlock');
+  };
+
+  /** The current account password: confirmed earlier, or typed into this step's extra field. */
+  const currentPassword = () => confirmedPassword.current ?? password;
+  const needsCurrentPassword = !confirmedPassword.current;
+
+  const run = async (action: () => Promise<void>, fallback: string) => {
+    setBusy(true);
+    setError(null);
+    try {
+      await action();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : fallback);
+    } finally {
+      setBusy(false);
+    }
   };
 
   const handleUnlock = async (e: React.FormEvent) => {
@@ -67,7 +119,7 @@ export const VaultLockScreen: React.FC<{ compact?: boolean }> = ({ compact = fal
       if (err instanceof VaultUnlockError && err.code === 'password_mismatch') {
         confirmedPassword.current = password;
         setPassword('');
-        setStep('recover');
+        go('recover');
       } else {
         setError(err instanceof Error ? err.message : 'Could not unlock your vault.');
       }
@@ -76,30 +128,41 @@ export const VaultLockScreen: React.FC<{ compact?: boolean }> = ({ compact = fal
     }
   };
 
-  const handleRecover = async (e: React.FormEvent) => {
+  const handleRecover = (e: React.FormEvent) => {
     e.preventDefault();
-    const accountPassword = confirmedPassword.current ?? password;
-    if (!secret.trim() || !accountPassword) return;
-    setBusy(true);
-    setError(null);
-    try {
-      const raw = useShares || /SBRS-/i.test(secret)
-        ? await combineRecoveryShares(secret.split(/\r?\n/).filter((l) => l.trim()))
-        : await parseRecoveryCode(secret);
+    if (!secret.trim() || !currentPassword()) return;
+    void run(async () => {
+      const raw =
+        useShares || /SBRS-/i.test(secret)
+          ? await combineRecoveryShares(secret.split(/\r?\n/).filter((l) => l.trim()))
+          : await parseRecoveryCode(secret);
       try {
-        // On success the vault unlocks and the replacement kit is shown app-wide.
-        await recoverVault(accountPassword, raw);
+        // On success the vault unlocks and the replacement code is shown app-wide.
+        await recoverVault(currentPassword(), raw);
       } finally {
         raw.fill(0);
       }
       confirmedPassword.current = null;
-      setSecret('');
-      setPassword('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'That recovery code did not work.');
-    } finally {
-      setBusy(false);
-    }
+    }, 'That recovery code did not work.');
+  };
+
+  const handlePrevious = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!previousPassword || !currentPassword()) return;
+    void run(async () => {
+      // Re-seals everything under the current password and issues a recovery code (shown app-wide).
+      await migrateFromPreviousPassword(previousPassword, currentPassword());
+      confirmedPassword.current = null;
+    }, 'Could not unlock with that password.');
+  };
+
+  const handleReset = (e: React.FormEvent) => {
+    e.preventDefault();
+    if (confirmText !== RESET_VAULT_CONFIRMATION || !currentPassword()) return;
+    void run(async () => {
+      await startFreshVault(currentPassword());
+      confirmedPassword.current = null;
+    }, 'Could not reset your vault.');
   };
 
   if (!user) return null;
@@ -110,14 +173,32 @@ export const VaultLockScreen: React.FC<{ compact?: boolean }> = ({ compact = fal
     </p>
   );
 
+  const currentPasswordField = needsCurrentPassword && (
+    <>
+      <label className="sr-only" htmlFor={ids.pw}>
+        Your current password
+      </label>
+      <input
+        id={ids.pw}
+        className="form-input lock-input"
+        type="password"
+        autoComplete="current-password"
+        placeholder="Your current password"
+        value={password}
+        onChange={(e) => setPassword(e.target.value)}
+        disabled={busy}
+      />
+    </>
+  );
+
   return (
     <div className={`vault-lock${compact ? ' vault-lock-compact' : ''}`}>
       <div className="vault-lock-card">
-        <div className="vault-lock-icon" aria-hidden="true">
-          {step === 'unlock' ? <Lock size={26} /> : <LifeBuoy size={26} />}
+        <div className={`vault-lock-icon${step === 'reset' ? ' is-danger' : ''}`} aria-hidden="true">
+          {ICONS[step]}
         </div>
 
-        {step === 'unlock' ? (
+        {step === 'unlock' && (
           <form onSubmit={handleUnlock} noValidate>
             <h2 className="vault-lock-title">Your vault is locked</h2>
             <p className="vault-lock-sub">Enter your password to open it, {user.username}.</p>
@@ -153,91 +234,143 @@ export const VaultLockScreen: React.FC<{ compact?: boolean }> = ({ compact = fal
               {busy ? 'Unlocking…' : 'Unlock'}
             </button>
           </form>
-        ) : (
+        )}
+
+        {step === 'recover' && (
           <form onSubmit={handleRecover} noValidate>
             <h2 className="vault-lock-title">Your password was changed</h2>
-            {hasKit === false ? (
-              <>
-                <p className="vault-lock-sub">
-                  Your files are still locked with your previous password, and no recovery code was set up for this account.
-                  Unlock with your previous password instead, then set up a recovery code so this cannot happen again.
-                </p>
-                <button type="button" className="btn btn-primary lock-submit" onClick={goBack}>
-                  Use previous password
-                </button>
-              </>
+            <p className="vault-lock-sub">
+              Your files are still locked with your previous password. Enter the recovery code you saved to move them to
+              your new password.
+            </p>
+
+            <label className="sr-only" htmlFor={ids.secret}>
+              {useShares ? 'Recovery shares, one per line' : 'Recovery code'}
+            </label>
+            {useShares ? (
+              <textarea
+                id={ids.secret}
+                ref={firstField}
+                className="form-input lock-input lock-mono"
+                rows={4}
+                spellCheck={false}
+                autoComplete="off"
+                placeholder={'SBRS-…\nSBRS-…'}
+                value={secret}
+                onChange={(e) => setSecret(e.target.value)}
+                disabled={busy}
+              />
             ) : (
-              <>
-                <p className="vault-lock-sub">
-                  Your files are still locked with your previous password. Enter the recovery code you saved when you
-                  created your account to move them to your new password.
-                </p>
-
-                <label className="sr-only" htmlFor={ids.secret}>
-                  {useShares ? 'Recovery shares, one per line' : 'Recovery code'}
-                </label>
-                {useShares ? (
-                  <textarea
-                    id={ids.secret}
-                    ref={firstField}
-                    className="form-input lock-input lock-mono"
-                    rows={4}
-                    spellCheck={false}
-                    autoComplete="off"
-                    placeholder={'SBRS-…\nSBRS-…'}
-                    value={secret}
-                    onChange={(e) => setSecret(e.target.value)}
-                    disabled={busy}
-                  />
-                ) : (
-                  <input
-                    id={ids.secret}
-                    ref={firstField}
-                    className="form-input lock-input lock-mono"
-                    spellCheck={false}
-                    autoComplete="off"
-                    placeholder="SBRC-XXXX-XXXX-…"
-                    value={secret}
-                    onChange={(e) => setSecret(e.target.value)}
-                    disabled={busy}
-                  />
-                )}
-
-                {!confirmedPassword.current && (
-                  <>
-                    <label className="sr-only" htmlFor={ids.pw}>
-                      Your new password
-                    </label>
-                    <input
-                      id={ids.pw}
-                      className="form-input lock-input"
-                      type="password"
-                      autoComplete="current-password"
-                      placeholder="Your new password"
-                      value={password}
-                      onChange={(e) => setPassword(e.target.value)}
-                      disabled={busy}
-                    />
-                  </>
-                )}
-
-                {errorEl}
-                <button
-                  type="submit"
-                  className="btn btn-primary lock-submit"
-                  disabled={busy || !secret.trim() || !(confirmedPassword.current || password)}
-                >
-                  {busy ? 'Restoring…' : 'Restore my files'}
-                </button>
-                <button type="button" className="lock-link" onClick={() => setUseShares((v) => !v)} disabled={busy}>
-                  {useShares ? 'I have a single recovery code' : 'I split my code into shares'}
-                </button>
-              </>
+              <input
+                id={ids.secret}
+                ref={firstField}
+                className="form-input lock-input lock-mono"
+                spellCheck={false}
+                autoComplete="off"
+                placeholder="SBRC-XXXX-XXXX-…"
+                value={secret}
+                onChange={(e) => setSecret(e.target.value)}
+                disabled={busy}
+              />
             )}
-            <button type="button" className="lock-link" onClick={goBack} disabled={busy}>
-              <ArrowLeft size={13} aria-hidden="true" /> Try a different password
+            {currentPasswordField}
+            {errorEl}
+            <button type="submit" className="btn btn-primary lock-submit" disabled={busy || !secret.trim() || !currentPassword()}>
+              {busy ? 'Restoring…' : 'Restore my files'}
+            </button>
+            <button type="button" className="lock-link" onClick={() => setUseShares((v) => !v)} disabled={busy}>
+              {useShares ? 'I have a single recovery code' : 'I split my code into shares'}
+            </button>
+            <button type="button" className="lock-link" onClick={() => go('previous')} disabled={busy}>
+              I lost my recovery code
             </button>
           </form>
+        )}
+
+        {step === 'previous' && (
+          <form onSubmit={handlePrevious} noValidate>
+            <h2 className="vault-lock-title">Your password was changed</h2>
+            <p className="vault-lock-sub">
+              Your files are still locked with the password you used before the reset
+              {hasKit === false ? ', and this account has no recovery code' : ''}. Enter that previous password once and
+              we'll move your files to your new one.
+            </p>
+
+            <label className="sr-only" htmlFor={ids.prev}>
+              Previous password
+            </label>
+            <input
+              id={ids.prev}
+              ref={firstField}
+              className="form-input lock-input"
+              type="password"
+              autoComplete="off"
+              placeholder="Previous password"
+              value={previousPassword}
+              onChange={(e) => setPreviousPassword(e.target.value)}
+              disabled={busy}
+            />
+            {currentPasswordField}
+            {errorEl}
+            <button type="submit" className="btn btn-primary lock-submit" disabled={busy || !previousPassword || !currentPassword()}>
+              {busy ? 'Updating…' : 'Unlock and update'}
+            </button>
+            {hasKit && (
+              <button type="button" className="lock-link" onClick={() => go('recover')} disabled={busy}>
+                Use my recovery code instead
+              </button>
+            )}
+            <button type="button" className="lock-link" onClick={() => go('reset')} disabled={busy}>
+              I don't remember my previous password
+            </button>
+          </form>
+        )}
+
+        {step === 'reset' && (
+          <form onSubmit={handleReset} noValidate>
+            <h2 className="vault-lock-title">Start over with an empty vault</h2>
+            <p className="vault-lock-sub">
+              Without your previous password or a recovery code, nobody can decrypt your existing files, including SecureBox.
+              That is what keeps them private. You can delete{' '}
+              {docCount === null ? 'them' : `your ${docCount} file${docCount === 1 ? '' : 's'}`} and start a new, empty
+              vault. Files others shared with you will need to be shared again.
+            </p>
+            <p className="vault-lock-sub">
+              If you might still remember your previous password, wait: this can't be undone.
+            </p>
+
+            <label className="lock-label" htmlFor={ids.confirm}>
+              Type <strong>{RESET_VAULT_CONFIRMATION}</strong> to confirm
+            </label>
+            <input
+              id={ids.confirm}
+              ref={firstField}
+              className="form-input lock-input"
+              autoComplete="off"
+              spellCheck={false}
+              value={confirmText}
+              onChange={(e) => setConfirmText(e.target.value)}
+              disabled={busy}
+            />
+            {currentPasswordField}
+            {errorEl}
+            <button
+              type="submit"
+              className="btn lock-submit lock-danger"
+              disabled={busy || confirmText !== RESET_VAULT_CONFIRMATION || !currentPassword()}
+            >
+              {busy ? 'Deleting…' : 'Delete and start over'}
+            </button>
+            <button type="button" className="lock-link" onClick={() => go('previous')} disabled={busy}>
+              <ArrowLeft size={13} aria-hidden="true" /> I remember it, go back
+            </button>
+          </form>
+        )}
+
+        {step !== 'unlock' && step !== 'reset' && (
+          <button type="button" className="lock-link lock-link-back" onClick={startOver} disabled={busy}>
+            <ArrowLeft size={13} aria-hidden="true" /> Back to sign-in password
+          </button>
         )}
 
         <p className="vault-lock-foot">

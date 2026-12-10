@@ -22,7 +22,17 @@ import {
   sealKekForRecovery,
   splitRecoverySecret,
 } from '../../core/recovery/recoveryKit';
-import { clearVaultKek, loadVaultKek, saveVaultKek, touchVaultKek, VAULT_IDLE_TIMEOUT_MS } from './vaultSessionStore';
+import {
+  answerSessionPeers,
+  clearVaultKek,
+  clearVaultKekIfExpired,
+  getRememberUnlock,
+  loadVaultKek,
+  saveVaultKek,
+  setRememberUnlock as storeRememberUnlock,
+  touchVaultKek,
+  VAULT_IDLE_TIMEOUT_MS,
+} from './vaultSessionStore';
 
 export type AuthState = 'loading' | 'authenticated' | 'unauthenticated';
 
@@ -38,6 +48,9 @@ export type RecoveryKitOptions = { mode: 'code' } | { mode: 'shamir'; threshold:
 export type RecoveryKitOutput = { mode: 'code'; code: string } | { mode: 'shamir'; threshold: number; shares: string[] };
 
 /** Why the vault is locked while signed in: 'password_mismatch' means stored keys predate a password reset. */
+/** Phrase the user types to confirm deleting an unrecoverable vault. Must match the server. */
+export const RESET_VAULT_CONFIRMATION = 'DELETE MY VAULT';
+
 export type VaultLockReason = 'not_unlocked' | 'password_mismatch' | null;
 
 /**
@@ -71,9 +84,13 @@ interface AuthContextType {
   unlockVault: (password: string) => Promise<void>;
   /** Forgets the vault keys in this tab and the session store; the user stays signed in. */
   lockVault: () => void;
-  /** A recovery kit the user has not yet confirmed saving (issued at sign-up or after recovery). */
+  /** Per-browser: keep the vault unlocked across page reloads (key stored on disk) or memory only. */
+  rememberUnlock: boolean;
+  setRememberUnlock: (remember: boolean) => Promise<void>;
+  /** A recovery kit the user has not yet confirmed saving (issued at sign-up, on request, or after recovery). */
   pendingRecoveryKit: RecoveryKitOutput | null;
-  dismissPendingRecoveryKit: () => void;
+  /** Records on the server that the user stored the pending code; only then does the kit count as active. */
+  confirmPendingRecoveryKit: () => Promise<void>;
   ensureSharingKeypair: () => Promise<CryptoKey | null>;
   /** Private key matching the key version a share was wrapped to (current or retired). */
   getSharingPrivateKeyForVersion: (keyVersion: number) => Promise<CryptoKey>;
@@ -82,6 +99,10 @@ interface AuthContextType {
   rotateSharingKeypair: () => Promise<{ keyVersion: number; rewrappedShares: number; skippedShares: number }>;
   createRecoveryKit: (password: string, options: RecoveryKitOptions) => Promise<RecoveryKitOutput>;
   recoverVault: (currentPassword: string, recoverySecret: Uint8Array) => Promise<{ documents: number; newKit: RecoveryKitOutput | null }>;
+  /** Re-seals a vault still locked under the pre-reset password so the current password opens it. */
+  migrateFromPreviousPassword: (previousPassword: string, currentPassword: string) => Promise<{ documents: number }>;
+  /** Last resort: deletes the unreadable vault and starts an empty one under the current password. */
+  startFreshVault: (currentPassword: string) => Promise<{ deletedDocuments: number }>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -119,7 +140,12 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   const [sharingKeyVersion, setSharingKeyVersion] = useState<number | null>(null);
   const [masterKek, setMasterKek] = useState<CryptoKey | null>(null);
   const [vaultLockReason, setVaultLockReason] = useState<VaultLockReason>(null);
-  const [pendingRecoveryKit, setPendingRecoveryKit] = useState<RecoveryKitOutput | null>(null);
+  /** The code to show plus its sealed KEK, which identifies exactly this kit when confirming. */
+  const [pendingKit, setPendingKit] = useState<{ output: RecoveryKitOutput; wrappedKek: string } | null>(null);
+  const setPendingRecoveryKit = (output: RecoveryKitOutput | null, wrappedKek?: string) =>
+    setPendingKit(output && wrappedKek ? { output, wrappedKek } : null);
+  const channelRef = React.useRef<BroadcastChannel | null>(null);
+  const [rememberUnlock, setRememberUnlockState] = useState<boolean>(() => getRememberUnlock());
 
   const userRef = React.useRef<User | null>(null);
   userRef.current = user;
@@ -194,24 +220,62 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
   };
 
   /** Only treats the vault as unlocked if `kek` opens our keys; remembers it for this browser session. */
-  const unlockWithKek = async (kek: CryptoKey, uid: string): Promise<boolean> => {
+  /**
+   * `persist`: store the key for this browser session. Only a fresh unlock (password or recovery)
+   * stores it; restoring a stored key must not re-store it, or reloads would reset its lifetime.
+   */
+  const unlockWithKek = async (kek: CryptoKey, uid: string, persist = true): Promise<boolean> => {
     const privKey = await ensureSharingKeypair(kek, uid);
     if (!privKey) return false;
     setMasterKek(kek);
     setVaultLockReason(null);
-    await saveVaultKek(uid, kek);
+    if (persist) await saveVaultKek(uid, kek);
     return true;
   };
 
   const unlockWith = async (password: string, uid: string): Promise<boolean> =>
     unlockWithKek(await deriveMasterKek(password, uid), uid);
 
+  /**
+   * Accounts without a recovery kit are one password reset away from losing everything, so issue
+   * one (shown once, app-wide) whenever we hold a password that is known to open the vault.
+   */
+  const issueKitIfMissing = async (password: string, uid: string): Promise<void> => {
+    try {
+      const existing = await api.getRecoveryKit();
+      // A confirmed kit, or one another tab is showing right now, needs nothing from us.
+      if (existing && (existing.confirmed || Date.now() - existing.createdAt < 10 * 60 * 1000)) return;
+      const kekBytes = await deriveMasterKekBytes(password, uid);
+      try {
+        const { record, output } = await buildRecoveryKit(kekBytes, uid, { mode: 'code' });
+        // ifAbsent makes the server the arbiter: if two tabs race, only one code is ever shown.
+        if (!(await api.saveRecoveryKit(record, { ifAbsent: true }))) return;
+        if (userRef.current?.id === uid) setPendingRecoveryKit(output, record.wrappedKek);
+      } finally {
+        kekBytes.fill(0);
+      }
+    } catch {
+      // Non-fatal: one can still be created from Security & recovery.
+    }
+  };
+
+  const confirmPendingRecoveryKit = async (): Promise<void> => {
+    if (!pendingKit) return;
+    await api.confirmRecoveryKit(pendingKit.wrappedKek);
+    setPendingKit(null);
+  };
+
   const unlockVault = async (password: string): Promise<void> => {
     const currentUser = userRef.current;
     if (!currentUser) {
       throw new Error('You must be signed in to unlock your vault.');
     }
-    if (await unlockWith(password, currentUser.id)) return;
+    if (await unlockWith(password, currentUser.id)) {
+      // This password opens the vault, so a kit sealed from it restores the vault even if it is not
+      // the account password any more (recovery then moves everything to the account password).
+      void issueKitIfMissing(password, currentUser.id);
+      return;
+    }
     // Tell a typo apart from a vault still sealed under a pre-reset password.
     const isAccountPassword = await api.verifyPassword(password).catch(() => false);
     if (isAccountPassword) {
@@ -221,13 +285,28 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     throw new VaultUnlockError('wrong_password', 'Incorrect password.');
   };
 
-  const lockVault = () => {
-    if (!userRef.current) return;
+  /**
+   * Forgets the vault keys in this tab. An explicit Lock also clears the stored key and locks every
+   * other tab; an idle lock is local, since the user may still be active in another tab.
+   */
+  const lockVaultWith = ({ broadcast, clearStore }: { broadcast: boolean; clearStore: boolean }) => {
+    const uid = userRef.current?.id;
+    if (!uid) return;
     setCurrentSharingKey(null, null);
     retiredKeysRef.current = new Map();
     setMasterKek(null);
     setVaultLockReason('not_unlocked');
-    void clearVaultKek();
+    void (clearStore ? clearVaultKek() : clearVaultKekIfExpired());
+    if (broadcast) channelRef.current?.postMessage({ type: 'lock', userId: uid });
+  };
+  const lockVault = () => lockVaultWith({ broadcast: true, clearStore: true });
+
+  const setRememberUnlock = async (remember: boolean): Promise<void> => {
+    setRememberUnlockState(remember);
+    await storeRememberUnlock(remember); // turning it off deletes the stored key right away
+    const kek = masterKekRef.current;
+    const uid = userRef.current?.id;
+    if (remember && kek && uid) await saveVaultKek(uid, kek);
   };
 
   const requireUnlocked = (): { kek: CryptoKey; uid: string } => {
@@ -319,21 +398,25 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       }
       const { record, output } = await buildRecoveryKit(kekBytes, uid, options);
       await api.saveRecoveryKit(record);
+      // Shown app-wide; the kit counts as active only after the user confirms storing it.
+      setPendingRecoveryKit(output, record.wrappedKek);
       return output;
     } finally {
       kekBytes.fill(0);
     }
   };
 
-  const recoverVault: AuthContextType['recoverVault'] = async (currentPassword, recoverySecret) => {
+  /**
+   * Re-wraps every stored key from `oldKekBytes` to the KEK of `currentPassword` in one atomic
+   * server swap, together with a fresh recovery kit (the old one, if any, seals the old KEK).
+   */
+  const rekeyFromOldKek = async (
+    oldKekBytes: Uint8Array,
+    currentPassword: string,
+    kitOptions: RecoveryKitOptions
+  ): Promise<{ documents: number; newKit: RecoveryKitOutput }> => {
     const uid = userRef.current?.id;
     if (!uid) throw new Error('You must be signed in to recover your vault.');
-    // Verify first: re-keying under a mistyped password would lock the vault for good.
-    if (!(await api.verifyPassword(currentPassword))) throw new Error('Incorrect account password.');
-
-    const kit = await api.getRecoveryKit();
-    if (!kit) throw new Error('No recovery kit exists for this account.');
-    const oldKekBytes = await openKekWithRecovery(kit.wrappedKek, recoverySecret, uid);
     const newKekBytes = await deriveMasterKekBytes(currentPassword, uid);
     try {
       const oldKek = await importMasterKekBytes(oldKekBytes);
@@ -391,24 +474,70 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         });
       }
 
-      // The old kit seals the old KEK, so issue a replacement of the same shape in the same swap.
-      const options: RecoveryKitOptions =
-        kit.kind === 'shamir' && kit.threshold && kit.shareCount
-          ? { mode: 'shamir', threshold: kit.threshold, shareCount: kit.shareCount }
-          : { mode: 'code' };
-      const { record, output } = await buildRecoveryKit(newKekBytes, uid, options);
-
-      await api.rekeyVault({ encryptedPrivateKey, history, documents, recoveryKit: record });
+      const { record, output } = await buildRecoveryKit(newKekBytes, uid, kitOptions);
+      await api.rekeyVault({ password: currentPassword, encryptedPrivateKey, history, documents, recoveryKit: record });
 
       retiredKeysRef.current = new Map();
       await unlockWith(currentPassword, uid);
       // Old codes are now void; make sure the replacement is shown wherever recovery was started.
-      setPendingRecoveryKit(output);
+      setPendingRecoveryKit(output, record.wrappedKek);
       return { documents: documents.length, newKit: output };
     } finally {
-      oldKekBytes.fill(0);
       newKekBytes.fill(0);
     }
+  };
+
+  const recoverVault: AuthContextType['recoverVault'] = async (currentPassword, recoverySecret) => {
+    const uid = userRef.current?.id;
+    if (!uid) throw new Error('You must be signed in to recover your vault.');
+    // Verify first: re-keying under a mistyped password would lock the vault for good.
+    if (!(await api.verifyPassword(currentPassword))) throw new Error('Incorrect account password.');
+
+    const kit = await api.getRecoveryKit();
+    if (!kit) throw new Error('No recovery kit exists for this account.');
+    const oldKekBytes = await openKekWithRecovery(kit.wrappedKek, recoverySecret, uid);
+    try {
+      const options: RecoveryKitOptions =
+        kit.kind === 'shamir' && kit.threshold && kit.shareCount
+          ? { mode: 'shamir', threshold: kit.threshold, shareCount: kit.shareCount }
+          : { mode: 'code' };
+      return await rekeyFromOldKek(oldKekBytes, currentPassword, options);
+    } finally {
+      oldKekBytes.fill(0);
+    }
+  };
+
+  const migrateFromPreviousPassword: AuthContextType['migrateFromPreviousPassword'] = async (previousPassword, currentPassword) => {
+    const uid = userRef.current?.id;
+    if (!uid) throw new Error('You must be signed in.');
+    if (!(await api.verifyPassword(currentPassword))) throw new Error('Incorrect current password.');
+    const oldKekBytes = await deriveMasterKekBytes(previousPassword, uid);
+    try {
+      // Prove the previous password really opens the vault before changing anything.
+      const keypair = await api.getMyKeypair();
+      if (keypair) {
+        const ok = await unwrapPrivateJwkWithKek(keypair.encryptedPrivateKey, await importMasterKekBytes(oldKekBytes), uid).then(
+          () => true,
+          () => false
+        );
+        if (!ok) throw new Error("That isn't the password your vault was locked with.");
+      }
+      const { documents } = await rekeyFromOldKek(oldKekBytes, currentPassword, { mode: 'code' });
+      return { documents };
+    } finally {
+      oldKekBytes.fill(0);
+    }
+  };
+
+  const startFreshVault: AuthContextType['startFreshVault'] = async (currentPassword) => {
+    const uid = userRef.current?.id;
+    if (!uid) throw new Error('You must be signed in.');
+    const { documents } = await api.resetVault(currentPassword, RESET_VAULT_CONFIRMATION);
+    retiredKeysRef.current = new Map();
+    // No keypair exists now, so unlocking creates a new one under the current password.
+    if (!(await unlockWith(currentPassword, uid))) throw new Error('Your vault was cleared, but a new one could not be created. Reload and sign in again.');
+    await issueKitIfMissing(currentPassword, uid);
+    return { deletedDocuments: documents };
   };
 
   useEffect(() => {
@@ -431,12 +560,14 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
           setUser(currentUser);
           userRef.current = currentUser;
           setVaultLockReason('not_unlocked');
-          if (storedKek && !(await unlockWithKek(storedKek, currentUser.id))) {
+          if (storedKek && !(await unlockWithKek(storedKek, currentUser.id, false))) {
             void clearVaultKek();
           }
           if (opId !== authOpIdRef.current) return;
           setAuthState('authenticated');
         } else {
+          // No live session (expired, or revoked elsewhere): never leave a usable key on disk.
+          void clearVaultKek();
           setUser(null);
           setAuthState('unauthenticated');
         }
@@ -467,7 +598,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     if (!(await unlockWith(password, res.user.id))) {
       // The account password is right (the server just accepted it), so the vault predates a reset.
       setVaultLockReason('password_mismatch');
+      return;
     }
+    void issueKitIfMissing(password, res.user.id);
   };
 
   const register = async (username: string, email: string, password: string) => {
@@ -489,18 +622,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       return;
     }
     // Issue a recovery code right away: in a zero-knowledge vault it is the only way back after a password reset.
-    try {
-      const kekBytes = await deriveMasterKekBytes(password, res.user.id);
-      try {
-        const { record, output } = await buildRecoveryKit(kekBytes, res.user.id, { mode: 'code' });
-        await api.saveRecoveryKit(record);
-        if (opId === authOpIdRef.current) setPendingRecoveryKit(output);
-      } finally {
-        kekBytes.fill(0);
-      }
-    } catch {
-      // Non-fatal: the vault works without a kit, and one can be created from Security & recovery.
-    }
+    if (opId === authOpIdRef.current) await issueKitIfMissing(password, res.user.id);
   };
 
   const logout = async (): Promise<LogoutResult> => {
@@ -515,6 +637,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     } catch (err) {
       errorMsg = err instanceof Error ? err.message : 'Server session revocation failed';
     } finally {
+      // The session cookie is shared, so every other tab is signed out too: tell them now.
+      channelRef.current?.postMessage({ type: 'logout' });
       // Fail-closed on the client: always clear client authentication and session state immediately
       teardownSession(
         errorMsg ? 'Signed out locally. Server could not be contacted to invalidate remote session.' : null
@@ -528,6 +652,29 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       error: errorMsg,
     };
   };
+
+  // While unlocked, vouch for this browser session to tabs opened next to this one.
+  useEffect(() => answerSessionPeers((userId) => Boolean(masterKekRef.current) && userRef.current?.id === userId), []);
+
+  // Lock and logout apply to every open tab of this origin.
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const channel = new BroadcastChannel('securebox-vault');
+    channelRef.current = channel;
+    channel.onmessage = (e: MessageEvent<{ type?: string; userId?: string }>) => {
+      if (!userRef.current) return;
+      if (e.data?.type === 'lock' && e.data.userId === userRef.current.id) {
+        lockVaultWith({ broadcast: false, clearStore: false });
+      } else if (e.data?.type === 'logout') {
+        ++authOpIdRef.current;
+        teardownSession('You were signed out in another tab.');
+      }
+    };
+    return () => {
+      channel.close();
+      channelRef.current = null;
+    };
+  }, []);
 
   // Auto-lock after inactivity. Activity also keeps the session-stored key from expiring.
   useEffect(() => {
@@ -544,7 +691,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     const events: Array<keyof WindowEventMap> = ['pointerdown', 'keydown', 'wheel', 'touchstart'];
     events.forEach((e) => window.addEventListener(e, onActivity, { passive: true }));
     const timer = window.setInterval(() => {
-      if (Date.now() - lastActive >= VAULT_IDLE_TIMEOUT_MS) lockVault();
+      if (Date.now() - lastActive >= VAULT_IDLE_TIMEOUT_MS) lockVaultWith({ broadcast: false, clearStore: false });
     }, 30_000);
     return () => {
       events.forEach((e) => window.removeEventListener(e, onActivity));
@@ -579,14 +726,18 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         vaultLockReason: masterKek ? null : vaultLockReason,
         unlockVault,
         lockVault,
-        pendingRecoveryKit,
-        dismissPendingRecoveryKit: () => setPendingRecoveryKit(null),
+        rememberUnlock,
+        setRememberUnlock,
+        pendingRecoveryKit: pendingKit?.output ?? null,
+        confirmPendingRecoveryKit,
         ensureSharingKeypair: () => ensureSharingKeypair(),
         getSharingPrivateKeyForVersion,
         unwrapShareKey,
         rotateSharingKeypair,
         createRecoveryKit,
         recoverVault,
+        migrateFromPreviousPassword,
+        startFreshVault,
       }}
     >
       {children}
