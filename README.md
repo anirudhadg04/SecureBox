@@ -22,7 +22,7 @@ SecureBox is a full-stack web application designed to give users cryptographic c
 ```
 [ React 18 + Vite UI ]  (Web Crypto API: AES-256-GCM, ECDH P-256, HKDF, SHA-256)
           │
-          │  /api/* (Vite Proxy -> :3001)
+          │  /api/* (Vite Proxy -> :3001, or uvicorn gateway main.py)
           │  HttpOnly SameSite=Strict Cookie + X-SecureBox-CSRF Header
           ▼
 [ Express 5 API Server ] (Auth, Rate Limiting, CSRF, Quota & Access Control)
@@ -100,16 +100,31 @@ Chunk *i* uses nonce `prefix || uint32 BE(i)` and AAD `header || uint32 BE(i) ||
 ### Prerequisites
 - Node.js `v20.0.0` or higher
 - npm `10.0.0` or higher
+- Python `3.10` or higher (only for the uvicorn entry point)
 
 ### Installation & Environment
 ```bash
 git clone <repository-url>
 cd SecureBox
 npm install
+pip install -r requirements.txt
 cp .env.example .env
 ```
 
-### Running Locally
+### Running with uvicorn (single command)
+```bash
+python -m uvicorn main:app --reload --host 127.0.0.1 --port 8081
+```
+Open [http://127.0.0.1:8081](http://127.0.0.1:8081). `main.py` is a small ASGI gateway: it serves the built frontend from `dist/` (building it first if missing), starts the Node/Express backend as a child process on a private loopback port, and proxies `/api/*` to it. The backend restarts on `server/*.ts` changes, and `--reload` restarts everything when `main.py` changes. After editing `src/`, run `npm run build` to refresh `dist/` (or set `SECUREBOX_BUILD=always`). Set `APP_BASE_URL=http://127.0.0.1:8081` so password-reset links point here.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `SECUREBOX_BUILD` | `auto` | `auto` builds `dist/` only if missing; `always` / `never` |
+| `SECUREBOX_NODE_WATCH` | on unless `NODE_ENV=production` | restart the backend when `server/` changes |
+| `SECUREBOX_BACKEND_PORT` | random free port | fixed loopback port for the backend |
+| `SECUREBOX_BACKEND_URL` | — | proxy to an already-running backend instead of starting one |
+
+### Running Locally (hot-reloading frontend)
 Start the backend API server (port `3001`) and Vite dev server (port `3000`, proxying `/api` to `127.0.0.1:3001`) in separate terminals:
 
 ```bash
@@ -141,17 +156,17 @@ For Gmail, enable 2-Step Verification and create an App Password at https://myac
 npx tsc --noEmit
 npm test
 ```
-Runs all **24 test files (233 tests)** across AES-GCM cryptography, `.sbox` v1/v2/v3 envelopes (including tampering cases), archive restoration, SHA-256 hashing, base64 encoding, Shamir secret sharing and recovery kits, cross-account sharing, key rotation and vault recovery through the real `AuthContext`, streaming binary uploads, session teardown, audit logging, server authorization, and WCAG 2.1 AA accessibility (axe-core and colour contrast).
+Runs all **26 test files (239 tests)** across AES-GCM cryptography, `.sbox` v1/v2/v3 envelopes (including tampering cases), archive restoration, SHA-256 hashing, base64 encoding, Shamir secret sharing and recovery kits, cross-account sharing, key rotation and vault recovery through the real `AuthContext`, streaming binary uploads, session teardown, audit logging, server authorization, and WCAG 2.1 AA accessibility (axe-core and colour contrast).
 
 ### Production Build
 ```bash
 npm run build
 NODE_ENV=production npm start
 ```
-Compiles TypeScript, outputs the production frontend bundle to `dist/`, and serves the full application on port `3001`.
+Compiles TypeScript, outputs the production frontend bundle to `dist/`, and serves the full application on port `3001` (Node only, no Python). The Docker image instead uses the uvicorn gateway.
 
 ### Docker Deployment
-A multi-stage `Dockerfile` and `docker-compose.yml` are included for single-container deployments (runs as a non-root `node` user, stores SQLite and `.sbox` files in `./data` on your host system via `./data:/app/data`, and includes an `/api/health` healthcheck):
+A multi-stage `Dockerfile` and `docker-compose.yml` are included for single-container deployments. The container runs `python -m uvicorn main:app` as a non-root `node` user on `$PORT` (default `8081`), keeps the Node backend on a private loopback port, stores SQLite and `.sbox` files in `/app/data`, and includes an `/api/health` healthcheck:
 
 ```bash
 # Build and start with Docker Compose
@@ -163,9 +178,22 @@ Or build and run directly with Docker:
 docker build -t securebox:latest .
 docker run -d \
   --name securebox \
-  -p 3001:3001 \
+  -p 8081:8081 \
   -v securebox_data:/app/data \
   securebox:latest
 ```
+Then open [http://localhost:8081](http://localhost:8081).
+
+### Deploying (any Docker host: VPS, Render, Railway, Fly.io, etc.)
+1. **Build from the `Dockerfile`.** No build command or start command is needed; the image's `CMD` starts uvicorn.
+2. **Port:** the app listens on `$PORT`. Most platforms inject it automatically; otherwise it defaults to `8081`.
+3. **Persistent storage (required):** mount a persistent volume/disk at `/app/data`. Without one, every redeploy wipes all accounts and documents.
+4. **HTTPS:** terminate TLS at the platform or a reverse proxy. Session cookies are `Secure` and Web Crypto needs a secure context.
+5. **Environment variables:**
+   - `APP_BASE_URL=https://your-domain` (password-reset links)
+   - `SMTP_*` for reset emails (see above)
+   - `FORWARDED_ALLOW_IPS`: IP/CIDR of the proxy in front of the container, so uvicorn trusts its `X-Forwarded-For` and rate limits see real client IPs. Default `127.0.0.1` (trust nobody external). On PaaS hosts, use the platform's documented proxy range. Avoid `*` unless the container is unreachable except through the proxy.
+6. **Single instance only:** SQLite and on-disk vault storage mean one replica. Don't scale horizontally.
+7. **Health check path:** `/api/health`.
 
 > **HTTPS Required in Production:** `NODE_ENV=production` enables `Secure` session cookies, and browser `window.crypto.subtle` requires a secure context (`https://` or `localhost`). Place SecureBox behind an HTTPS reverse proxy (Nginx, Caddy, Cloudflare, etc.). Set `COOKIE_SECURE=false` only if testing temporarily over plain HTTP on a non-localhost LAN IP.

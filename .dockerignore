@@ -19,3 +19,7 @@ mdfiles
 *.log
 README.md
 SECURITY.md
+__pycache__
+*.pyc
+.venv
+venv

@@ -33,6 +33,22 @@ jobs:
       - name: Build production bundle
         run: npm run build
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Smoke test uvicorn gateway
+        run: |
+          pip install -r requirements.txt
+          python -m uvicorn main:app --host 127.0.0.1 --port 8081 > gateway.log 2>&1 &
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:8081/api/health && break; sleep 1; done
+          curl -sf http://127.0.0.1:8081/api/health
+          curl -sf http://127.0.0.1:8081/ | grep -q '<div id="root"'
+          kill %1; wait || true
+          cat gateway.log
+
   docker:
     name: Docker Image Build
     runs-on: ubuntu-latest
@@ -50,6 +66,15 @@ jobs:
         with:
           context: .
           push: false
+          load: true
           tags: securebox:ci
           cache-from: type=gha
           cache-to: type=gha,mode=max
+
+      - name: Smoke test container
+        run: |
+          docker run -d --name sb -e PORT=9000 -p 9000:9000 securebox:ci
+          for i in $(seq 1 60); do curl -sf http://127.0.0.1:9000/api/health && break; sleep 1; done
+          curl -sf http://127.0.0.1:9000/api/health
+          curl -sf http://127.0.0.1:9000/ | grep -q '<div id="root"'
+          docker logs sb
