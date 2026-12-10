@@ -3,6 +3,7 @@ import type { Server } from 'http';
 import { createApp } from '../../server';
 import { resetRateLimitStore } from '../../server/middleware';
 import { MailMessage, setMailSenderForTesting, buildResetLink } from '../../server/mailer';
+import { loginBody, registrationBody, resetBody, v2Registration } from '../helpers/v2Auth';
 
 const PASSWORD = 'ResetMailPass!42';
 
@@ -36,7 +37,7 @@ describe('Password reset email', () => {
   async function register(): Promise<string> {
     const username = `mail_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const email = `${username}@test.example`;
-    const res = await post('/api/auth/register', { username, email, password: PASSWORD });
+    const res = await post('/api/auth/register', registrationBody(username, email, await v2Registration(PASSWORD)));
     expect(res.status).toBe(201);
     return email;
   }
@@ -62,9 +63,9 @@ describe('Password reset email', () => {
     const token = tokenFrom(outbox[0]);
     expect(outbox[0].html).toContain(buildResetLink(token));
 
-    expect((await post('/api/auth/reset-password', { token, newPassword: 'NewMailPass!77' })).status).toBe(200);
-    expect((await post('/api/auth/reset-password', { token, newPassword: 'OtherPass!77' })).status).toBe(400);
-    expect((await post('/api/auth/login', { identifier: email, password: 'NewMailPass!77' })).status).toBe(200);
+    expect((await post('/api/auth/reset-password', await resetBody(token, 'NewMailPass!77'))).status).toBe(200);
+    expect((await post('/api/auth/reset-password', await resetBody(token, 'OtherPass!77'))).status).toBe(400);
+    expect((await post('/api/auth/login', await loginBody(baseUrl, email, 'NewMailPass!77'))).status).toBe(200);
   });
 
   it('sends nothing for unknown emails but returns the same response', async () => {
@@ -81,8 +82,8 @@ describe('Password reset email', () => {
     await flush();
     expect(outbox).toHaveLength(2);
     const [first, second] = outbox.map(tokenFrom);
-    expect((await post('/api/auth/reset-password', { token: first, newPassword: 'NewMailPass!77' })).status).toBe(400);
-    expect((await post('/api/auth/reset-password', { token: second, newPassword: 'NewMailPass!77' })).status).toBe(200);
+    expect((await post('/api/auth/reset-password', await resetBody(first, 'NewMailPass!77'))).status).toBe(400);
+    expect((await post('/api/auth/reset-password', await resetBody(second, 'NewMailPass!77'))).status).toBe(200);
   });
 
   it('throttles reset emails per account', async () => {

@@ -11,6 +11,17 @@ import {
 } from '../middleware';
 import { audit } from '../audit';
 import { buildPasswordResetEmail, canSendMail, sendMail } from '../mailer';
+import { notifySecurityEvent } from '../notify';
+import {
+  decoyKdf,
+  getKeyParams,
+  isAuthKey,
+  keyParamsFor,
+  parseArgon2Params,
+  parseVaultKeyWrap,
+  verifyCredential,
+  verifyUserCredential,
+} from '../credentials';
 
 export const authRouter = Router();
 
@@ -20,6 +31,8 @@ const RESET_THROTTLE_MAX = 3;
 
 // Rate limiter for auth attempts: max 10 requests per minute per IP
 const authLimiter = createRateLimiter(60 * 1000, 10, 'Too many authentication attempts. Please wait a minute.');
+// Pre-login is cheap and precedes every sign-in, so it gets its own, roomier budget.
+const preloginLimiter = createRateLimiter(60 * 1000, 30, 'Too many requests. Please wait a minute.');
 
 /**
  * The dev-only reset token preview requires BOTH a non-production NODE_ENV and an explicit opt-in flag.
@@ -42,10 +55,15 @@ function setSessionCookie(res: Response, token: string): void {
 }
 
 /**
- * POST /api/auth/register
+ * POST /api/auth/register   { username, email, authKey, kdf, vaultKeyWrap }
+ * The password never reaches the server: the browser derives authKey (stored here as a PBKDF2
+ * hash) and seals a fresh random vault key under a key that never leaves the browser. Password
+ * length/strength rules are therefore enforced client-side.
  */
 authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  const { username, email, password } = req.body;
+  const { username, email, authKey } = req.body ?? {};
+  const kdf = parseArgon2Params(req.body?.kdf);
+  const vaultKeyWrap = parseVaultKeyWrap(req.body?.vaultKeyWrap);
 
   if (!username || typeof username !== 'string' || username.trim().length < 3 || username.trim().length > 32) {
     res.status(400).json({ error: 'Username must be between 3 and 32 characters.' });
@@ -55,8 +73,8 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
     res.status(400).json({ error: 'A valid email address is required.' });
     return;
   }
-  if (!password || typeof password !== 'string' || password.length < 8 || password.length > 128) {
-    res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
+  if (!isAuthKey(authKey) || !kdf || !vaultKeyWrap) {
+    res.status(400).json({ error: 'This version of the app is out of date. Reload the page and try again.' });
     return;
   }
 
@@ -74,14 +92,14 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
   }
 
   try {
-    const { hash, salt } = await hashPassword(password);
+    const { hash, salt } = await hashPassword(authKey);
     const userId = generateUuid();
     const now = Date.now();
 
     db.prepare(`
-      INSERT INTO users (id, username, email, password_hash, password_salt, role, created_at, updated_at)
-      VALUES (?, ?, ?, ?, ?, 'user', ?, ?)
-    `).run(userId, cleanUsername, cleanEmail, hash, salt, now, now);
+      INSERT INTO users (id, username, email, password_hash, password_salt, role, created_at, updated_at, auth_kdf, vault_key_wrap)
+      VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?, ?)
+    `).run(userId, cleanUsername, cleanEmail, hash, salt, now, now, JSON.stringify(kdf), JSON.stringify(vaultKeyWrap));
 
     // Create session
     const sessionToken = generateSecureToken();
@@ -116,6 +134,7 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
         storageQuotaBytes: 104857600,
       },
       csrfToken,
+      keyParams: { authKdf: kdf, vaultKeyWrap },
     });
   } catch {
     audit(req, { action: 'auth.register', resourceType: 'user', status: 'failure', details: { reason: 'server_error' } });
@@ -124,12 +143,35 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
 });
 
 /**
- * POST /api/auth/login
+ * POST /api/auth/prelogin   { identifier } -> { kdf }
+ * The Argon2id parameters the browser needs to derive authKey before signing in. Unknown
+ * identifiers get stable decoy parameters, so this does not reveal which accounts exist.
+ * Accounts not yet upgraded answer { algorithm: 'legacy' } until their next sign-in.
+ */
+authRouter.post('/prelogin', preloginLimiter, (req: AuthenticatedRequest, res: Response): void => {
+  const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim().toLowerCase() : '';
+  if (!identifier || identifier.length > 320) {
+    res.status(400).json({ error: 'Identifier required.' });
+    return;
+  }
+  const row = getDatabase()
+    .prepare(`SELECT auth_kdf FROM users WHERE lower(username) = ? OR lower(email) = ?`)
+    .get(identifier, identifier) as { auth_kdf: string | null } | undefined;
+  if (!row) {
+    res.json({ kdf: decoyKdf(identifier) });
+    return;
+  }
+  res.json({ kdf: row.auth_kdf ? JSON.parse(row.auth_kdf) : { algorithm: 'legacy' } });
+});
+
+/**
+ * POST /api/auth/login   { identifier, authKey }   (legacy accounts: { identifier, password })
  */
 authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  const { identifier, password } = req.body;
+  const { identifier, authKey, password } = req.body ?? {};
+  const credential = isAuthKey(authKey) ? authKey : typeof password === 'string' && password ? password : null;
 
-  if (!identifier || typeof identifier !== 'string' || !password || typeof password !== 'string') {
+  if (!identifier || typeof identifier !== 'string' || !credential) {
     res.status(400).json({ error: 'Invalid credentials.' });
     return;
   }
@@ -139,7 +181,7 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
 
   try {
     const user = db.prepare(`
-      SELECT id, username, email, password_hash, password_salt, role, storage_quota_bytes
+      SELECT id, username, email, password_hash, password_salt, role, storage_quota_bytes, auth_kdf, vault_key_wrap
       FROM users
       WHERE lower(username) = ? OR lower(email) = ?
     `).get(cleanIdentifier, cleanIdentifier) as {
@@ -150,17 +192,20 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
       password_salt: string;
       role: string;
       storage_quota_bytes: number;
+      auth_kdf: string | null;
+      vault_key_wrap: string | null;
     } | undefined;
 
     if (!user) {
       // Always perform a dummy comparison to mitigate timing attacks
-      await verifyPassword(password, '00'.repeat(32), '00'.repeat(64));
+      await verifyPassword(credential, '00'.repeat(32), '00'.repeat(64));
       audit(req, { action: 'auth.login', resourceType: 'user', status: 'failure', details: { reason: 'unknown_account' } });
       res.status(401).json({ error: 'Invalid username/email or password.' });
       return;
     }
 
-    const isValid = await verifyPassword(password, user.password_salt, user.password_hash);
+    // Upgraded accounts accept only authKey; a raw password is accepted only by legacy accounts.
+    const isValid = await verifyCredential(user, { authKey, password });
     if (!isValid) {
       audit(req, { userId: user.id, action: 'auth.login', resourceType: 'user', resourceId: user.id, status: 'failure', details: { reason: 'bad_password' } });
       res.status(401).json({ error: 'Invalid username/email or password.' });
@@ -201,6 +246,7 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
         storageQuotaBytes: user.storage_quota_bytes,
       },
       csrfToken,
+      keyParams: keyParamsFor(user),
     });
   } catch {
     res.status(500).json({ error: 'Internal authentication error. Please try again later.' });
@@ -227,15 +273,8 @@ authRouter.post('/logout', requireAuth, requireCsrf, (req: AuthenticatedRequest,
  * mistyped password can never re-wrap the vault under a KEK nobody can reproduce.
  */
 authRouter.post('/verify-password', authLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  const { password } = req.body ?? {};
-  if (typeof password !== 'string' || !password) {
-    res.status(400).json({ error: 'Password required.' });
-    return;
-  }
-  const row = getDatabase().prepare(`SELECT password_hash, password_salt FROM users WHERE id = ?`).get(req.user!.id) as
-    | { password_hash: string; password_salt: string }
-    | undefined;
-  const ok = !!row && (await verifyPassword(password, row.password_salt, row.password_hash));
+  // { authKey } for upgraded accounts, { password } for legacy ones.
+  const ok = await verifyUserCredential(req.user!.id, req.body);
   audit(req, { userId: req.user!.id, action: 'auth.verify_password', resourceType: 'user', resourceId: req.user!.id, status: ok ? 'success' : 'failure' });
   if (!ok) {
     // 403, not 401: a wrong re-entered password must not trip the client's session-expiry teardown.
@@ -243,6 +282,54 @@ authRouter.post('/verify-password', authLimiter, requireAuth, requireCsrf, async
     return;
   }
   res.json({ ok: true });
+});
+
+/**
+ * GET /api/auth/key-params -> { authKdf, vaultKeyWrap }
+ * What the browser needs to unlock the vault after a reload. Neither value is secret: the wrap
+ * opens only with a key derived in the browser from the password.
+ */
+authRouter.get('/key-params', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  res.json(getKeyParams(req.user!.id));
+});
+
+/**
+ * POST /api/auth/upgrade-auth   { password, authKey, kdf }
+ * One-time move of a legacy account to v2 credentials, at its first sign-in after the update.
+ * Verifies the legacy password, then stores a hash of authKey; from then on the raw password
+ * is refused everywhere. Vault keys are moved separately (POST /api/recovery/rekey).
+ */
+authRouter.post('/upgrade-auth', authLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const { authKey } = req.body ?? {};
+  const kdf = parseArgon2Params(req.body?.kdf);
+  if (!isAuthKey(authKey) || !kdf) {
+    res.status(400).json({ error: 'Invalid upgrade request.' });
+    return;
+  }
+  const db = getDatabase();
+  const row = db.prepare(`SELECT password_hash, password_salt, auth_kdf FROM users WHERE id = ?`).get(userId) as
+    | { password_hash: string; password_salt: string; auth_kdf: string | null }
+    | undefined;
+  if (!row || row.auth_kdf) {
+    res.status(409).json({ error: 'This account already uses the current sign-in method.' });
+    return;
+  }
+  if (!(await verifyCredential(row, { password: req.body?.password }))) {
+    audit(req, { userId, action: 'auth.upgrade', resourceType: 'user', resourceId: userId, status: 'denied', details: { reason: 'bad_password' } });
+    res.status(403).json({ error: 'Incorrect password.' });
+    return;
+  }
+  const { hash, salt } = await hashPassword(authKey);
+  const changed = db
+    .prepare(`UPDATE users SET password_hash = ?, password_salt = ?, auth_kdf = ?, updated_at = ? WHERE id = ? AND auth_kdf IS NULL`)
+    .run(hash, salt, JSON.stringify(kdf), Date.now(), userId).changes;
+  if (!changed) {
+    res.status(409).json({ error: 'This account already uses the current sign-in method.' });
+    return;
+  }
+  audit(req, { userId, action: 'auth.upgrade', resourceType: 'user', resourceId: userId, status: 'success' });
+  res.json(getKeyParams(userId));
 });
 
 /**
@@ -330,13 +417,17 @@ authRouter.post('/forgot-password', authLimiter, (req: AuthenticatedRequest, res
 });
 
 /**
- * POST /api/auth/reset-password
+ * POST /api/auth/reset-password   { token, authKey, kdf }
+ * Sets new v2 credentials derived in the browser from the new password. The vault key wrap is
+ * left alone: it is sealed under the old password, and only the user's recovery code or old
+ * password can move it to the new one.
  */
 authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
-  const { token, newPassword } = req.body;
+  const { token, authKey } = req.body ?? {};
+  const kdf = parseArgon2Params(req.body?.kdf);
 
-  if (!token || typeof token !== 'string' || !newPassword || typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
-    res.status(400).json({ error: 'Valid reset token and password (8-128 chars) required.' });
+  if (!token || typeof token !== 'string' || !isAuthKey(authKey) || !kdf) {
+    res.status(400).json({ error: 'Valid reset token and new password required.' });
     return;
   }
 
@@ -355,13 +446,14 @@ authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest
   }
 
   try {
-    const { hash, salt } = await hashPassword(newPassword);
+    const { hash, salt } = await hashPassword(authKey);
 
-    // Update password, mark token used, invalidate all active sessions
+    // Update credentials, mark token used, invalidate all active sessions
     const update = db.transaction(() => {
-      db.prepare(`UPDATE users SET password_hash = ?, password_salt = ?, updated_at = ? WHERE id = ?`).run(
+      db.prepare(`UPDATE users SET password_hash = ?, password_salt = ?, auth_kdf = ?, updated_at = ? WHERE id = ?`).run(
         hash,
         salt,
+        JSON.stringify(kdf),
         now,
         reset.user_id
       );
@@ -370,6 +462,7 @@ authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest
     });
     update();
     audit(req, { userId: reset.user_id, action: 'auth.password_reset', resourceType: 'user', resourceId: reset.user_id, status: 'success' });
+    notifySecurityEvent(reset.user_id, 'password_reset');
 
     res.json({
       message: 'Password has been reset successfully. Please log in with your new password.',

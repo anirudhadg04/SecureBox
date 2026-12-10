@@ -9,6 +9,7 @@ import { authRouter } from './routes/auth';
 import { documentsRouter } from './routes/documents';
 import { sharingRouter } from './routes/sharing';
 import { recoveryRouter } from './routes/recovery';
+import { startRetentionSweeper } from './retention';
 
 dotenv.config();
 
@@ -97,9 +98,12 @@ if (process.env.NODE_ENV !== 'test') {
   const server = app.listen(port, host, () => {
     console.log(`[SecureBox] Server running on ${host}:${port}`);
   });
+  // Deleted documents and restore points are purged 7 days after deletion.
+  const stopSweeper = startRetentionSweeper();
 
   const shutdown = (signal: string) => {
     console.log(`[SecureBox] Received ${signal}, shutting down cleanly...`);
+    stopSweeper();
     server.close(() => {
       closeDatabase();
       process.exit(0);

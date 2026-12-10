@@ -1,23 +1,26 @@
 import React, { useEffect, useId, useRef, useState } from 'react';
-import { Lock, LifeBuoy, ArrowLeft, Eye, EyeOff, X, History, TriangleAlert } from 'lucide-react';
+import { Lock, LifeBuoy, ArrowLeft, Eye, EyeOff, X, History, TriangleAlert, RotateCcw } from 'lucide-react';
 import { useAuth, VaultUnlockError, RESET_VAULT_CONFIRMATION } from '../context/AuthContext';
 import { api } from '../../services/api';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { combineRecoveryShares, parseRecoveryCode } from '../../core/recovery/recoveryKit';
+import { RestorePointList, useRestorePoints } from './RestorePoints';
 
 /**
  * unlock:   the normal case, one password field.
  * recover:  password is right but the vault predates a reset, and a recovery code exists.
  * previous: unlock with the pre-reset password; the vault is then moved to the current password.
- * reset:    nothing can open the vault any more; offer to delete it and start an empty one.
+ * reset:    nothing can open the vault any more; offer to set it aside and start an empty one.
+ * restore:  bring back an earlier vault or replaced keys (kept 7 days), e.g. after a takeover.
  */
-type Step = 'unlock' | 'recover' | 'previous' | 'reset';
+type Step = 'unlock' | 'recover' | 'previous' | 'reset' | 'restore';
 
 const ICONS: Record<Step, React.ReactNode> = {
   unlock: <Lock size={26} />,
   recover: <LifeBuoy size={26} />,
   previous: <History size={26} />,
   reset: <TriangleAlert size={26} />,
+  restore: <RotateCcw size={26} />,
 };
 
 /**
@@ -44,6 +47,9 @@ export const VaultLockScreen: React.FC<{ compact?: boolean }> = ({ compact = fal
   const confirmedPassword = useRef<string | null>(null);
   const ids = { pw: useId(), prev: useId(), secret: useId(), confirm: useId(), err: useId() };
   const firstField = useRef<HTMLInputElement & HTMLTextAreaElement>(null);
+  // Only looked up once the normal unlock has failed: restoring is a way out, not a daily option.
+  const [restorePoints] = useRestorePoints(step !== 'unlock');
+  const [restoreNote, setRestoreNote] = useState<string | null>(null);
 
   // Is there a recovery code to ask for? If not, go straight to the previous-password option.
   useEffect(() => {
@@ -331,12 +337,13 @@ export const VaultLockScreen: React.FC<{ compact?: boolean }> = ({ compact = fal
             <h2 className="vault-lock-title">Start over with an empty vault</h2>
             <p className="vault-lock-sub">
               Without your previous password or a recovery code, nobody can decrypt your existing files, including SecureBox.
-              That is what keeps them private. You can delete{' '}
-              {docCount === null ? 'them' : `your ${docCount} file${docCount === 1 ? '' : 's'}`} and start a new, empty
+              That is what keeps them private. You can set{' '}
+              {docCount === null ? 'them' : `your ${docCount} file${docCount === 1 ? '' : 's'}`} aside and start a new, empty
               vault. Files others shared with you will need to be shared again.
             </p>
             <p className="vault-lock-sub">
-              If you might still remember your previous password, wait: this can't be undone.
+              The old files stay encrypted on the server for 7 days, in case you find your password or code. You can restore
+              them from Security &amp; recovery until then; after that they are deleted for good.
             </p>
 
             <label className="lock-label" htmlFor={ids.confirm}>
@@ -365,6 +372,37 @@ export const VaultLockScreen: React.FC<{ compact?: boolean }> = ({ compact = fal
               <ArrowLeft size={13} aria-hidden="true" /> I remember it, go back
             </button>
           </form>
+        )}
+
+        {step === 'restore' && (
+          <div>
+            <h2 className="vault-lock-title">Restore an earlier version</h2>
+            <p className="vault-lock-sub">
+              These were replaced in the last 7 days. Restoring brings the files and keys back; you still need the password or
+              recovery code that protected them to open them.
+            </p>
+            <div aria-live="polite">{restoreNote && <p className="vault-lock-sub">{restoreNote}</p>}</div>
+            {restorePoints && restorePoints.length > 0 ? (
+              <RestorePointList
+                points={restorePoints}
+                knownPassword={confirmedPassword.current}
+                onRestored={({ unlocked }) => {
+                  if (!unlocked) {
+                    setRestoreNote('Restored. Open it with the password or recovery code it was protected by.');
+                    go('recover');
+                  }
+                }}
+              />
+            ) : (
+              <p className="vault-lock-sub">Nothing to restore.</p>
+            )}
+          </div>
+        )}
+
+        {(step === 'recover' || step === 'previous' || step === 'reset') && restorePoints && restorePoints.length > 0 && (
+          <button type="button" className="lock-link" onClick={() => go('restore')} disabled={busy}>
+            <RotateCcw size={13} aria-hidden="true" /> Restore an earlier version (last 7 days)
+          </button>
         )}
 
         {step !== 'unlock' && step !== 'reset' && (

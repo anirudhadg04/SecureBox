@@ -124,20 +124,17 @@ describe('Server Authentication & Crypto Engine', () => {
 
       // 3. Register user and login successfully
       const uniqueUsername = `user_${Date.now()}`;
+      const { v2Registration, registrationBody, loginBody } = await import('../helpers/v2Auth');
       await fetch(`${baseUrl}/api/auth/register`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          username: uniqueUsername,
-          email: `${uniqueUsername}@test.com`,
-          password: 'Password123!',
-        }),
+        body: JSON.stringify(registrationBody(uniqueUsername, `${uniqueUsername}@test.com`, await v2Registration('Password123!'))),
       });
 
       const loginRes = await fetch(`${baseUrl}/api/auth/login`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ identifier: uniqueUsername, password: 'Password123!' }),
+        body: JSON.stringify(await loginBody(baseUrl, uniqueUsername, 'Password123!')),
       });
       expect(loginRes.status).toBe(200);
       const loginJson = await loginRes.json();

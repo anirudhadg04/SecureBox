@@ -7,32 +7,13 @@ import { getDatabase } from '../db';
 import { generateUuid, isValidKekEnvelopePayload } from '../crypto';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware';
 import { audit } from '../audit';
+import { getStorageDir, resolveStoragePath } from '../storage';
+import { hiddenBytes, LIVE_DOC, liveBytes, quotaError, RETENTION_MS } from '../retention';
 
 export const documentsRouter = Router();
 
-function getStorageDir(): string {
-  const dir = process.env.VAULT_STORAGE_DIR || './data/vault_storage';
-  if (!fs.existsSync(dir)) {
-    fs.mkdirSync(dir, { recursive: true });
-  }
-  return dir;
-}
-
-/**
- * Resolves a stored document path across OS/container boundaries (e.g. Windows
- * backslashes or a relocated VAULT_STORAGE_DIR).
- */
-export function resolveStoragePath(storedPath: string): string {
-  const normalized = storedPath.replace(/\\/g, '/');
-  const relocated = path.join(getStorageDir(), path.posix.basename(normalized));
-  if (fs.existsSync(relocated)) {
-    return relocated;
-  }
-  if (fs.existsSync(normalized)) {
-    return normalized;
-  }
-  return normalized;
-}
+// Re-exported for existing importers; the helpers live in ../storage.
+export { getStorageDir, resolveStoragePath } from '../storage';
 
 /**
  * GET /api/documents
@@ -48,19 +29,16 @@ documentsRouter.get('/', requireAuth, (req: AuthenticatedRequest, res: Response)
       d.file_count, d.sha256_ciphertext, d.wrapped_key_owner, d.created_at, d.updated_at,
       (SELECT COUNT(*) FROM document_shares s WHERE s.document_id = d.id AND s.status = 'active') AS active_shares_count
     FROM documents d
-    WHERE d.owner_id = ?
+    WHERE d.owner_id = ? AND ${LIVE_DOC}
     ORDER BY d.created_at DESC
   `).all(userId);
 
-  // Storage usage calculation
-  const usageRow = db.prepare(`
-    SELECT COALESCE(SUM(ciphertext_size), 0) AS total_used FROM documents WHERE owner_id = ?
-  `).get(userId) as { total_used: number };
-
   res.json({
     documents: docs,
-    usageBytes: usageRow.total_used,
+    usageBytes: liveBytes(db, userId),
     quotaBytes: req.user!.storageQuotaBytes,
+    /** Recently deleted and archived files: not counted in usageBytes, removed after 7 days. */
+    hiddenBytes: hiddenBytes(db, userId),
   });
 });
 
@@ -116,13 +94,10 @@ documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, 
   const db = getDatabase();
 
   // Storage quota check
-  const usageRow = db.prepare(`
-    SELECT COALESCE(SUM(ciphertext_size), 0) AS total_used FROM documents WHERE owner_id = ?
-  `).get(userId) as { total_used: number };
-
-  if (usageRow.total_used + ciphertextSize > req.user!.storageQuotaBytes) {
+  const overQuota = quotaError(db, userId, req.user!.storageQuotaBytes, ciphertextSize);
+  if (overQuota) {
     audit(req, { userId, action: 'document.upload', resourceType: 'document', status: 'denied', details: { reason: 'quota_exceeded', sizeBytes: ciphertextSize } });
-    res.status(413).json({ error: 'Storage quota exceeded. Please free up space before uploading.' });
+    res.status(413).json({ error: overQuota });
     return;
   }
 
@@ -248,11 +223,13 @@ documentsRouter.post('/upload', requireAuth, requireCsrf, async (req: Authentica
     if (!Number.isSafeInteger(fileCount) || fileCount < 1) throw new UploadAbort(400, 'bad_file_count', 'Invalid file count.');
 
     const db = getDatabase();
-    const used = (db.prepare(`SELECT COALESCE(SUM(ciphertext_size), 0) AS total_used FROM documents WHERE owner_id = ?`).get(userId) as { total_used: number }).total_used;
-    const remaining = req.user!.storageQuotaBytes - used;
+    const quota = req.user!.storageQuotaBytes;
+    const live = liveBytes(db, userId);
+    // Room left under both limits: the quota for live files, and 2x quota including hidden ones.
+    const remaining = Math.min(quota - live, 2 * quota - live - hiddenBytes(db, userId));
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > remaining) {
-      throw new UploadAbort(413, 'quota_exceeded', 'Storage quota exceeded. Please free up space before uploading.');
+      throw new UploadAbort(413, 'quota_exceeded', quotaError(db, userId, quota, declared) ?? 'Storage quota exceeded. Please free up space before uploading.');
     }
 
     // Count, cap, hash and sniff the stream as it passes through to disk.
@@ -306,8 +283,7 @@ documentsRouter.post('/upload', requireAuth, requireCsrf, async (req: Authentica
     const now = Date.now();
     // Re-check quota at commit time so concurrent uploads cannot jointly overshoot it.
     const committed = db.transaction((): boolean => {
-      const usedNow = (db.prepare(`SELECT COALESCE(SUM(ciphertext_size), 0) AS total_used FROM documents WHERE owner_id = ?`).get(userId) as { total_used: number }).total_used;
-      if (usedNow + received > req.user!.storageQuotaBytes) return false;
+      if (quotaError(db, userId, req.user!.storageQuotaBytes, received)) return false;
       db.prepare(`
         INSERT INTO documents (
           id, owner_id, name, ciphertext_size, plaintext_size, mime_type, format_version,
@@ -352,9 +328,9 @@ documentsRouter.get('/:id/download', requireAuth, (req: AuthenticatedRequest, re
   const doc = db.prepare(`
     SELECT d.id, d.name, d.storage_path, d.wrapped_key_owner, d.owner_id
     FROM documents d
-    WHERE d.id = ? AND (
-      d.owner_id = ? OR 
-      EXISTS (SELECT 1 FROM document_shares s WHERE s.document_id = d.id AND s.recipient_id = ? AND s.status = 'active')
+    WHERE d.id = ? AND ${LIVE_DOC} AND (
+      d.owner_id = ? OR
+      EXISTS (SELECT 1 FROM document_shares s WHERE s.document_id = d.id AND s.recipient_id = ? AND s.status = 'active' AND s.archive_id IS NULL)
     )
   `).get(docId, userId, userId) as {
     id: string;
@@ -398,11 +374,20 @@ documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, (req: Authen
     return;
   }
 
+  // Only upgrades a key that is not yet wrapped. A KEK envelope is never overwritten here, or a
+  // stolen session could replace every document key with garbage and destroy the vault.
   const db = getDatabase();
-  const result = db.prepare(`
-    UPDATE documents SET wrapped_key_owner = ?, updated_at = ?
-    WHERE id = ? AND owner_id = ?
-  `).run(wrappedKeyOwner, Date.now(), docId, userId);
+  const current = db.prepare(`SELECT d.wrapped_key_owner FROM documents d WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`).get(docId, userId) as
+    | { wrapped_key_owner: string }
+    | undefined;
+  if (current && isValidKekEnvelopePayload(current.wrapped_key_owner)) {
+    audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'denied', details: { reason: 'already_wrapped' } });
+    res.status(409).json({ error: 'This document key is already protected.' });
+    return;
+  }
+  const result = current
+    ? db.prepare(`UPDATE documents SET wrapped_key_owner = ?, updated_at = ? WHERE id = ? AND owner_id = ?`).run(wrappedKeyOwner, Date.now(), docId, userId)
+    : { changes: 0 };
 
   if (result.changes === 0) {
     audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'denied' });
@@ -416,38 +401,69 @@ documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, (req: Authen
 
 /**
  * DELETE /api/documents/:id
- * Permanently deletes the document artifact and records.
+ * Moves the document to "Recently deleted": hidden from the vault and from share recipients at
+ * once, restorable for 7 days, then purged with its file and shares (see ../retention).
  */
 documentsRouter.delete('/:id', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
   const userId = req.user!.id;
   const docId = String(req.params.id);
   const db = getDatabase();
+  const now = Date.now();
 
-  // Strict ownership check
-  const doc = db.prepare(`SELECT id, storage_path FROM documents WHERE id = ? AND owner_id = ?`).get(docId, userId) as {
-    id: string;
-    storage_path: string;
-  } | undefined;
-
-  if (!doc) {
+  const result = db.prepare(`UPDATE documents AS d SET deleted_at = ?, updated_at = ? WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`).run(now, now, docId, userId);
+  if (result.changes === 0) {
     audit(req, { userId, action: 'document.delete', resourceType: 'document', resourceId: docId, status: 'denied' });
     res.status(404).json({ error: 'Document not found or access denied.' });
     return;
   }
-
-  // Remove file from disk
-  const resolvedPath = resolveStoragePath(doc.storage_path);
-  if (fs.existsSync(resolvedPath)) {
-    try {
-      fs.unlinkSync(resolvedPath);
-    } catch {
-      // Continue to remove DB entry even if disk file error
-    }
-  }
-
-  // Cascade delete cleans up document_shares
-  db.prepare(`DELETE FROM documents WHERE id = ?`).run(docId);
   audit(req, { userId, action: 'document.delete', resourceType: 'document', resourceId: docId, status: 'success' });
+  res.json({ message: 'Moved to Recently deleted. You can restore it for 7 days.', purgeAt: now + RETENTION_MS });
+});
 
-  res.json({ message: 'Document permanently deleted from vault.' });
+/**
+ * GET /api/documents/deleted
+ * The caller's recently deleted documents (not those inside an archived vault).
+ */
+documentsRouter.get('/deleted', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  const userId = req.user!.id;
+  const docs = getDatabase()
+    .prepare(`
+      SELECT d.id, d.name, d.ciphertext_size, d.plaintext_size, d.mime_type, d.format_version, d.file_count,
+        d.wrapped_key_owner, d.created_at, d.deleted_at, d.deleted_at + ? AS purge_at
+      FROM documents d
+      WHERE d.owner_id = ? AND d.deleted_at IS NOT NULL AND d.archive_id IS NULL AND d.deleted_at + ? > ?
+      ORDER BY d.deleted_at DESC
+    `)
+    .all(RETENTION_MS, userId, RETENTION_MS, Date.now());
+  res.json({ documents: docs });
+});
+
+/**
+ * POST /api/documents/:id/restore
+ * Brings a recently deleted document back (its shares become visible again). Counts toward the
+ * quota again, so it must fit.
+ */
+documentsRouter.post('/:id/restore', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+  const userId = req.user!.id;
+  const docId = String(req.params.id);
+  const db = getDatabase();
+  const now = Date.now();
+  const outcome = db.transaction((): 'ok' | 'missing' | 'quota' => {
+    const doc = db
+      .prepare(`SELECT ciphertext_size FROM documents WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL AND archive_id IS NULL AND deleted_at + ? > ?`)
+      .get(docId, userId, RETENTION_MS, now) as { ciphertext_size: number } | undefined;
+    if (!doc) return 'missing';
+    if (liveBytes(db, userId) + doc.ciphertext_size > req.user!.storageQuotaBytes) return 'quota';
+    db.prepare(`UPDATE documents SET deleted_at = NULL, updated_at = ? WHERE id = ?`).run(now, docId);
+    return 'ok';
+  })();
+  if (outcome !== 'ok') {
+    audit(req, { userId, action: 'document.restore', resourceType: 'document', resourceId: docId, status: outcome === 'quota' ? 'denied' : 'failure', details: { reason: outcome } });
+    res
+      .status(outcome === 'quota' ? 413 : 404)
+      .json({ error: outcome === 'quota' ? 'Not enough free space to restore this file. Free up space and try again.' : 'This file can no longer be restored.' });
+    return;
+  }
+  audit(req, { userId, action: 'document.restore', resourceType: 'document', resourceId: docId, status: 'success' });
+  res.json({ message: 'File restored.' });
 });

@@ -3,6 +3,7 @@ import { getDatabase } from '../db';
 import { generateUuid, isValidKekEnvelopePayload } from '../crypto';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware';
 import { audit } from '../audit';
+import { LIVE_DOC } from '../retention';
 
 export const sharingRouter = Router();
 
@@ -98,8 +99,8 @@ sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequ
 
   const db = getDatabase();
   const now = Date.now();
-  const existing = db.prepare(`SELECT public_key_jwk, key_version FROM user_keypairs WHERE user_id = ?`).get(userId) as
-    | { public_key_jwk: string; key_version: number }
+  const existing = db.prepare(`SELECT public_key_jwk, key_version, encrypted_private_key FROM user_keypairs WHERE user_id = ?`).get(userId) as
+    | { public_key_jwk: string; key_version: number; encrypted_private_key: string }
     | undefined;
 
   if (existing) {
@@ -107,6 +108,13 @@ sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequ
     // Replacing the public key would silently orphan every share wrapped to it: use /keypair/rotate.
     if (!samePublicKey(existing.public_key_jwk, publicKeyJwk)) {
       audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'denied', details: { reason: 'public_key_change_requires_rotation' } });
+      res.status(409).json({ error: 'A sharing keypair already exists. Use key rotation to replace it.' });
+      return;
+    }
+    // Only a legacy plaintext private key may be upgraded here. An existing envelope is never
+    // overwritten, or a stolen session could replace it with garbage and lock the owner out.
+    if (isValidKekEnvelopePayload(existing.encrypted_private_key)) {
+      audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'denied', details: { reason: 'already_wrapped' } });
       res.status(409).json({ error: 'A sharing keypair already exists. Use key rotation to replace it.' });
       return;
     }
@@ -234,7 +242,7 @@ sharingRouter.post('/keypair/rotate', requireAuth, requireCsrf, (req: Authentica
       const updateShare = db.prepare(`
         UPDATE document_shares
         SET wrapped_key_recipient = ?, ephemeral_public_key_jwk = ?, recipient_key_version = ?
-        WHERE id = ? AND recipient_id = ? AND status = 'active'
+        WHERE id = ? AND recipient_id = ? AND status = 'active' AND archive_id IS NULL
       `);
       for (const r of rewrappedShares as Array<{ shareId: string; wrappedKeyRecipient: string; ephemeralPublicKeyJwk: EcPublicJwk }>) {
         const result = updateShare.run(r.wrappedKeyRecipient, canonicalPublicJwk(r.ephemeralPublicKeyJwk), next, r.shareId, userId);
@@ -295,7 +303,7 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
   const db = getDatabase();
 
   // Verify sender is owner of the document
-  const doc = db.prepare(`SELECT id, name FROM documents WHERE id = ? AND owner_id = ?`).get(documentId, senderId);
+  const doc = db.prepare(`SELECT d.id, d.name FROM documents d WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`).get(documentId, senderId);
   if (!doc) {
     audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: String(documentId), status: 'denied', details: { reason: 'not_owner' } });
     res.status(404).json({ error: 'Document not found or you are not the owner.' });
@@ -382,7 +390,7 @@ sharingRouter.get('/shared-with-me', requireAuth, (req: AuthenticatedRequest, re
     FROM document_shares s
     JOIN documents d ON s.document_id = d.id
     JOIN users u ON s.sender_id = u.id
-    WHERE s.recipient_id = ? AND s.status = 'active'
+    WHERE s.recipient_id = ? AND s.status = 'active' AND s.archive_id IS NULL AND ${LIVE_DOC}
     ORDER BY s.created_at DESC
   `).all(userId) as Array<{
     share_id: string;
@@ -425,7 +433,7 @@ sharingRouter.get('/shared-by-me', requireAuth, (req: AuthenticatedRequest, res:
     FROM document_shares s
     JOIN documents d ON s.document_id = d.id
     JOIN users u ON s.recipient_id = u.id
-    WHERE s.sender_id = ?
+    WHERE s.sender_id = ? AND ${LIVE_DOC}
     ORDER BY s.created_at DESC
   `).all(userId) as Array<{
     share_id: string;
