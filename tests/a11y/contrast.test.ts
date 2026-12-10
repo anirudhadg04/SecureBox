@@ -1,7 +1,8 @@
 /**
  * Stage 4: WCAG 2.1 AA colour contrast (1.4.3 text >= 4.5:1, 1.4.11 focus indicator >= 3:1),
- * computed from the real design tokens in src/index.css. Semi-transparent backgrounds are
- * composited over the darkest page background, which is the worst case.
+ * computed from the real design tokens in src/index.css. The theme is dark with light text, so
+ * semi-transparent backgrounds are composited over the lightest page tone (the violet ambient
+ * glow), which is the worst case.
  */
 import { describe, expect, it } from 'vitest';
 import fs from 'fs';
@@ -42,14 +43,15 @@ const ratio = (a: RGB, b: RGB) => {
   return (hi + 0.05) / (lo + 0.05);
 };
 
-// Darkest stop of --sb-bg-gradient is the worst-case backdrop for translucent surfaces.
-const PAGE: RGB = [0xb9, 0xdd, 0xfb];
+// Lightest page tone (--sb-bg-gradient under the violet ambient glow) is the worst-case backdrop
+// for light text on translucent surfaces.
+const PAGE: RGB = [0x2a, 0x24, 0x58];
 const WHITE: RGB = [255, 255, 255];
 const bg = (name: string) => parseColor(token(name), PAGE);
 
 const backgrounds: Record<string, RGB> = {
-  white: WHITE,
   page: PAGE,
+  'surface-solid': bg('--sb-surface-solid'),
   surface: bg('--sb-surface'),
   'app-bg': bg('--sb-app-bg'),
   'surface-subtle': bg('--sb-surface-subtle'),

@@ -211,7 +211,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
                         width: '36px',
                         height: '36px',
                         borderRadius: '50%',
-                        background: 'var(--border-focus)',
+                        background: 'linear-gradient(135deg, #8b6cff, #4f46e5)',
                         color: '#fff',
                         display: 'flex',
                         alignItems: 'center',
