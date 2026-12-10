@@ -6,20 +6,20 @@ services:
     container_name: securebox
     restart: unless-stopped
     ports:
-      - "3001:3001"
+      - "8081:8081"
     # Secrets (SESSION_SECRET, SMTP_*) come from the git-ignored .env; values under `environment` override it.
     env_file:
       - path: .env
         required: false
     environment:
       NODE_ENV: production
-      HOST: 0.0.0.0
-      PORT: 3001
+      PORT: 8081
       DATABASE_PATH: /app/data/securebox.db
       VAULT_STORAGE_DIR: /app/data/vault_storage
       USER_STORAGE_QUOTA_BYTES: 104857600
-      TRUST_PROXY: 1
-      # Set COOKIE_SECURE=false ONLY when testing over plain HTTP on a non-localhost LAN IP.
+      # IPs/CIDRs of your reverse proxy, so uvicorn trusts its X-Forwarded-For (real client IP for rate limits).
+      FORWARDED_ALLOW_IPS: ${FORWARDED_ALLOW_IPS:-127.0.0.1}
+      # Secure cookies work on http://localhost. Set COOKIE_SECURE=false ONLY when testing over plain HTTP on a LAN IP.
       # Behind an HTTPS reverse proxy (Nginx, Caddy, Cloudflare, etc.), keep true.
       COOKIE_SECURE: "true"
     volumes:
