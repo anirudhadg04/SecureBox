@@ -7,6 +7,10 @@ services:
     restart: unless-stopped
     ports:
       - "3001:3001"
+    # Secrets (SESSION_SECRET, SMTP_*) come from the git-ignored .env; values under `environment` override it.
+    env_file:
+      - path: .env
+        required: false
     environment:
       NODE_ENV: production
       HOST: 0.0.0.0
@@ -19,7 +23,4 @@ services:
       # Behind an HTTPS reverse proxy (Nginx, Caddy, Cloudflare, etc.), keep true.
       COOKIE_SECURE: "true"
     volumes:
-      - securebox_data:/app/data
-
-volumes:
-  securebox_data:
+      - ./data:/app/data

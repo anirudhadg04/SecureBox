@@ -1,0 +1,97 @@
+import { describe, expect, it, beforeAll, afterAll, beforeEach } from 'vitest';
+import type { Server } from 'http';
+import { createApp } from '../../server';
+import { resetRateLimitStore } from '../../server/middleware';
+import { MailMessage, setMailSenderForTesting, buildResetLink } from '../../server/mailer';
+
+const PASSWORD = 'ResetMailPass!42';
+
+describe('Password reset email', () => {
+  let server: Server;
+  let baseUrl: string;
+  let outbox: MailMessage[] = [];
+
+  beforeAll(() => {
+    resetRateLimitStore();
+    setMailSenderForTesting(async (m) => {
+      outbox.push(m);
+    });
+    server = createApp().listen(0);
+    baseUrl = `http://127.0.0.1:${(server.address() as any).port}`;
+  });
+
+  afterAll(() => {
+    setMailSenderForTesting(null);
+    server?.close();
+  });
+
+  beforeEach(() => {
+    outbox = [];
+    resetRateLimitStore();
+  });
+
+  const post = (path: string, body: unknown) =>
+    fetch(`${baseUrl}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+
+  async function register(): Promise<string> {
+    const username = `mail_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
+    const email = `${username}@test.example`;
+    const res = await post('/api/auth/register', { username, email, password: PASSWORD });
+    expect(res.status).toBe(201);
+    return email;
+  }
+
+  const flush = () => new Promise((r) => setTimeout(r, 20));
+
+  function tokenFrom(m: MailMessage): string {
+    const match = m.text.match(/#reset-token=([A-Za-z0-9%_-]+)/);
+    expect(match).not.toBeNull();
+    return decodeURIComponent(match![1]);
+  }
+
+  it('emails a single-use link whose token resets the password', async () => {
+    const email = await register();
+    const res = await post('/api/auth/forgot-password', { email: email.toUpperCase() });
+    const body = await res.json();
+    expect(body.message).toMatch(/If an account matches/);
+    expect('devResetToken' in body).toBe(false);
+    await flush();
+
+    expect(outbox).toHaveLength(1);
+    expect(outbox[0].to).toBe(email);
+    const token = tokenFrom(outbox[0]);
+    expect(outbox[0].html).toContain(buildResetLink(token));
+
+    expect((await post('/api/auth/reset-password', { token, newPassword: 'NewMailPass!77' })).status).toBe(200);
+    expect((await post('/api/auth/reset-password', { token, newPassword: 'OtherPass!77' })).status).toBe(400);
+    expect((await post('/api/auth/login', { identifier: email, password: 'NewMailPass!77' })).status).toBe(200);
+  });
+
+  it('sends nothing for unknown emails but returns the same response', async () => {
+    const res = await post('/api/auth/forgot-password', { email: 'nobody-here@test.example' });
+    expect((await res.json()).message).toMatch(/If an account matches/);
+    await flush();
+    expect(outbox).toHaveLength(0);
+  });
+
+  it('invalidates earlier links when a new one is requested', async () => {
+    const email = await register();
+    await post('/api/auth/forgot-password', { email });
+    await post('/api/auth/forgot-password', { email });
+    await flush();
+    expect(outbox).toHaveLength(2);
+    const [first, second] = outbox.map(tokenFrom);
+    expect((await post('/api/auth/reset-password', { token: first, newPassword: 'NewMailPass!77' })).status).toBe(400);
+    expect((await post('/api/auth/reset-password', { token: second, newPassword: 'NewMailPass!77' })).status).toBe(200);
+  });
+
+  it('throttles reset emails per account', async () => {
+    const email = await register();
+    for (let i = 0; i < 5; i++) {
+      const res = await post('/api/auth/forgot-password', { email });
+      expect(res.status).toBe(200);
+    }
+    await flush();
+    expect(outbox).toHaveLength(3);
+  });
+});

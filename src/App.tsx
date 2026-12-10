@@ -33,6 +33,21 @@ const AppContent: React.FC = () => {
   const [activeSection, setActiveSection] = useState<NavigationSection>('encrypt');
   const [showAuthModal, setShowAuthModal] = useState<boolean>(false);
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('register');
+  // Token from an emailed password-reset link (/#reset-token=...). Read once, then scrubbed from the URL.
+  const [resetLinkToken, setResetLinkToken] = useState<string>('');
+
+  useEffect(() => {
+    const match = window.location.hash.match(/^#reset-token=([^&]+)/);
+    if (!match) return;
+    try {
+      setResetLinkToken(decodeURIComponent(match[1]));
+      setShowAuthModal(true);
+    } catch {
+      // Malformed link; ignore.
+    }
+    // Remove the token from the address bar and history so it can't be reused from there.
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+  }, []);
   const [workspaceOpen, setWorkspaceOpen] = useState<boolean>(true);
   const [documentsOpen, setDocumentsOpen] = useState<boolean>(true);
   const [collabOpen, setCollabOpen] = useState<boolean>(true);
@@ -849,12 +864,14 @@ const AppContent: React.FC = () => {
 
       {/* Auth Modal */}
       {showAuthModal && (
-        <div className="modal-backdrop" onClick={() => setShowAuthModal(false)}>
+        <div className="modal-backdrop" onClick={() => { setShowAuthModal(false); setResetLinkToken(""); }}>
           <div onClick={(e) => e.stopPropagation()} style={{ width: '100%', maxWidth: '440px' }}>
             <AuthModal
               initialMode={authModalMode}
+              initialResetToken={resetLinkToken}
               onClose={() => {
                 setShowAuthModal(false);
+                setResetLinkToken('');
               }}
             />
           </div>
