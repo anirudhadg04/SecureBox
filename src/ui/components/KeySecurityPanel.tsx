@@ -1,5 +1,5 @@
 import React, { useEffect, useId, useState } from 'react';
-import { KeyRound, LifeBuoy, RefreshCcw, Copy, Download, Check } from 'lucide-react';
+import { KeyRound, LifeBuoy, RefreshCcw, Copy, Download, Check, ChevronDown, ShieldCheck, ShieldAlert, X } from 'lucide-react';
 import { useAuth, RecoveryKitOutput } from '../context/AuthContext';
 import { api, RecoveryKitRecord } from '../../services/api';
 import { Banner } from './common/Banner';
@@ -58,23 +58,21 @@ export const RecoveryKitDisplay: React.FC<{ kit: RecoveryKitOutput; onDone: () =
           ))}
         </ol>
       )}
-      <div style={{ display: 'flex', gap: '8px', flexWrap: 'wrap', marginTop: '12px' }}>
-        <button type="button" className="btn btn-secondary btn-sm" onClick={copy}>
-          {copied ? <Check size={14} aria-hidden="true" /> : <Copy size={14} aria-hidden="true" />}
-          <span>{copied ? 'Copied' : 'Copy'}</span>
+      <div className="ks-kit-actions">
+        <button type="button" className="ks-icon-btn" onClick={copy} aria-label={copied ? 'Copied' : 'Copy to clipboard'} title="Copy">
+          {copied ? <Check size={15} aria-hidden="true" /> : <Copy size={15} aria-hidden="true" />}
         </button>
-        <button type="button" className="btn btn-secondary btn-sm" onClick={download}>
-          <Download size={14} aria-hidden="true" />
-          <span>Download .txt</span>
+        <button type="button" className="ks-icon-btn" onClick={download} aria-label="Download as text file" title="Download .txt">
+          <Download size={15} aria-hidden="true" />
+        </button>
+        <label className="ks-confirm" htmlFor={confirmId}>
+          <input id={confirmId} type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
+          <span>I've stored it safely</span>
+        </label>
+        <button type="button" className="btn btn-primary btn-sm" disabled={!confirmed} onClick={onDone}>
+          Done
         </button>
       </div>
-      <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginTop: '12px' }}>
-        <input id={confirmId} type="checkbox" checked={confirmed} onChange={(e) => setConfirmed(e.target.checked)} />
-        <label htmlFor={confirmId}>I have stored my recovery {kit.mode === 'code' ? 'code' : 'shares'} safely.</label>
-      </div>
-      <button type="button" className="btn btn-primary btn-sm" style={{ marginTop: '12px' }} disabled={!confirmed} onClick={onDone}>
-        Done
-      </button>
     </div>
   );
 };
@@ -83,20 +81,23 @@ export const RecoveryKitDisplay: React.FC<{ kit: RecoveryKitOutput; onDone: () =
 const RecoverVaultForm: React.FC = () => {
   const { recoverVault } = useAuth();
   const [password, setPassword] = useState('');
-  const [mode, setMode] = useState<'code' | 'shares'>('code');
   const [secretText, setSecretText] = useState('');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [result, setResult] = useState<{ documents: number; newKit: RecoveryKitOutput | null } | null>(null);
   const ids = { pw: useId(), secret: useId(), help: useId() };
 
+  // Shares are prefixed SBRS-; a single code is SBRC-. Detect instead of asking.
+  const isShares = /SBRS-/i.test(secretText);
+
   const submit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
     setBusy(true);
     try {
-      const secret =
-        mode === 'code' ? await parseRecoveryCode(secretText) : await combineRecoveryShares(secretText.split(/\r?\n/));
+      const secret = isShares
+        ? await combineRecoveryShares(secretText.split(/\r?\n/).filter((l) => l.trim()))
+        : await parseRecoveryCode(secretText);
       try {
         setResult(await recoverVault(password, secret));
       } finally {
@@ -124,44 +125,47 @@ const RecoverVaultForm: React.FC = () => {
   }
 
   return (
-    <form onSubmit={submit} aria-describedby={ids.help}>
-      <p id={ids.help} className="form-help-strong">
-        If your password was reset, your vault keys are still sealed under the old one. Your recovery kit unseals them and
-        re-protects everything under your current password.
+    <form onSubmit={submit} aria-describedby={ids.help} className="ks-tile ks-tile-wide">
+      <p id={ids.help} className="ks-muted">
+        Your vault is still sealed under your old password. Paste your recovery code, or your shares one per line, to re-protect
+        it under your current password.
       </p>
       {error && <Banner variant="error" title="Recovery failed">{error}</Banner>}
       <div className="form-group">
-        <label className="form-label" htmlFor={ids.pw}>Current account password</label>
-        <input id={ids.pw} className="form-input" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required disabled={busy} />
-      </div>
-      <fieldset className="form-group" style={{ border: 'none' }} disabled={busy}>
-        <legend className="form-label">Recovery kit type</legend>
-        <label style={{ marginRight: '16px' }}>
-          <input type="radio" name="recovery-mode" checked={mode === 'code'} onChange={() => setMode('code')} /> Single code
+        <label className="form-label" htmlFor={ids.secret}>
+          {isShares ? 'Recovery shares' : 'Recovery code or shares'}
         </label>
-        <label>
-          <input type="radio" name="recovery-mode" checked={mode === 'shares'} onChange={() => setMode('shares')} /> Shares (one per line)
-        </label>
-      </fieldset>
-      <div className="form-group">
-        <label className="form-label" htmlFor={ids.secret}>{mode === 'code' ? 'Recovery code' : 'Recovery shares'}</label>
         <textarea
           id={ids.secret}
-          className="form-input"
-          rows={mode === 'code' ? 2 : 5}
+          className="form-input ks-input"
+          rows={isShares ? 4 : 2}
           spellCheck={false}
           autoComplete="off"
-          placeholder={mode === 'code' ? 'SBRC-XXXX-XXXX-…' : 'SBRS-2-1-ABCD-…\nSBRS-2-3-ABCD-…'}
+          placeholder={'SBRC-XXXX-XXXX-…\n(or SBRS-… shares, one per line)'}
           value={secretText}
           onChange={(e) => setSecretText(e.target.value)}
           required
           disabled={busy}
         />
       </div>
-      <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !password || !secretText.trim()}>
-        <LifeBuoy size={14} aria-hidden="true" />
-        <span>{busy ? 'Recovering…' : 'Recover vault'}</span>
-      </button>
+      <div className="ks-inline-row">
+        <input
+          id={ids.pw}
+          className="form-input ks-input"
+          type="password"
+          autoComplete="current-password"
+          placeholder="Current account password"
+          aria-label="Current account password"
+          value={password}
+          onChange={(e) => setPassword(e.target.value)}
+          required
+          disabled={busy}
+        />
+        <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !password || !secretText.trim()}>
+          <LifeBuoy size={14} aria-hidden="true" />
+          <span>{busy ? 'Recovering…' : 'Recover vault'}</span>
+        </button>
+      </div>
     </form>
   );
 };
@@ -173,13 +177,14 @@ const ManageKeys: React.FC = () => {
   const [rotating, setRotating] = useState(false);
   const [status, setStatus] = useState<{ variant: 'success' | 'error'; text: string } | null>(null);
 
+  const [formOpen, setFormOpen] = useState(false);
   const [password, setPassword] = useState('');
   const [mode, setMode] = useState<'code' | 'shamir'>('code');
   const [threshold, setThreshold] = useState(2);
   const [shareCount, setShareCount] = useState(3);
   const [creating, setCreating] = useState(false);
   const [newKit, setNewKit] = useState<RecoveryKitOutput | null>(null);
-  const ids = { pw: useId(), m: useId(), n: useId() };
+  const ids = { pw: useId(), m: useId(), n: useId(), split: useId() };
 
   const refreshKit = () => {
     api.getRecoveryKit().then(setKitRecord).catch(() => setKitRecord(null));
@@ -212,6 +217,7 @@ const ManageKeys: React.FC = () => {
     try {
       const kit = await createRecoveryKit(password, mode === 'code' ? { mode: 'code' } : { mode: 'shamir', threshold, shareCount });
       setNewKit(kit);
+      setFormOpen(false);
       setPassword('');
       refreshKit();
     } catch (err) {
@@ -221,67 +227,136 @@ const ManageKeys: React.FC = () => {
     }
   };
 
+  const shamirValid = threshold >= 2 && shareCount >= threshold && shareCount <= 16;
+  const kitSummary = kitRecord
+    ? `${kitRecord.kind === 'shamir' ? `${kitRecord.threshold}-of-${kitRecord.shareCount} shares` : 'Single code'} · ${new Date(kitRecord.createdAt).toLocaleDateString()}`
+    : kitRecord === null
+      ? 'Without a kit, a forgotten password means a lost vault.'
+      : 'Checking…';
+
   return (
     <div>
       <div aria-live="polite">{status && <Banner variant={status.variant}>{status.text}</Banner>}</div>
 
-      <h4 className="section-subheading">Sharing keypair</h4>
-      <p className="form-help-strong">
-        Current key version: <strong>{sharingKeyVersion ?? '—'}</strong>. Rotating issues a new keypair; new shares to you use
-        it, and existing shares are re-wrapped so nothing becomes unreadable.
-      </p>
-      <button type="button" className="btn btn-secondary btn-sm" onClick={rotate} disabled={rotating}>
-        <RefreshCcw size={14} aria-hidden="true" />
-        <span>{rotating ? 'Rotating…' : 'Rotate sharing keys'}</span>
-      </button>
-
-      <h4 className="section-subheading" style={{ marginTop: '20px' }}>Recovery kit</h4>
-      <p className="form-help-strong">
-        {kitRecord === undefined
-          ? 'Checking recovery kit…'
-          : kitRecord
-            ? `A ${kitRecord.kind === 'shamir' ? `${kitRecord.threshold}-of-${kitRecord.shareCount} share` : 'single-code'} kit was created ${new Date(kitRecord.createdAt).toLocaleDateString()}. Creating a new one invalidates it.`
-            : 'No recovery kit yet. Without one, forgetting your password means losing access to your vault.'}
-      </p>
-
       {newKit ? (
-        <RecoveryKitDisplay kit={newKit} onDone={() => setNewKit(null)} />
+        <div className="ks-tile ks-tile-wide">
+          <RecoveryKitDisplay kit={newKit} onDone={() => setNewKit(null)} />
+        </div>
       ) : (
-        <form onSubmit={create}>
-          <fieldset className="form-group" style={{ border: 'none' }} disabled={creating}>
-            <legend className="form-label">Kit type</legend>
-            <label style={{ marginRight: '16px' }}>
-              <input type="radio" name="kit-mode" checked={mode === 'code'} onChange={() => setMode('code')} /> Single recovery code
-            </label>
-            <label>
-              <input type="radio" name="kit-mode" checked={mode === 'shamir'} onChange={() => setMode('shamir')} /> Split into shares (M of N)
-            </label>
-          </fieldset>
-          {mode === 'shamir' && (
-            <div style={{ display: 'flex', gap: '12px', flexWrap: 'wrap' }}>
-              <div className="form-group">
-                <label className="form-label" htmlFor={ids.m}>Shares required (M)</label>
-                <input id={ids.m} className="form-input" type="number" min={2} max={shareCount} value={threshold} onChange={(e) => setThreshold(Number(e.target.value))} disabled={creating} />
+        <div className="ks-grid">
+          {/* Recovery kit: the important one */}
+          <section className={`ks-tile${formOpen ? ' ks-tile-wide' : ''}`} aria-labelledby={`${ids.pw}-h`}>
+            <div className="ks-tile-head">
+              <span className={`ks-tile-icon ${kitRecord ? 'is-ok' : 'is-warn'}`} aria-hidden="true">
+                {kitRecord ? <ShieldCheck size={18} /> : <ShieldAlert size={18} />}
+              </span>
+              <div className="ks-tile-text">
+                <h4 id={`${ids.pw}-h`} className="ks-tile-title">
+                  Recovery kit
+                  {kitRecord !== undefined && (
+                    <span className={`ks-pill ${kitRecord ? 'is-ok' : 'is-warn'}`}>{kitRecord ? 'Active' : 'Not set up'}</span>
+                  )}
+                </h4>
+                <p className="ks-muted">{kitSummary}</p>
               </div>
-              <div className="form-group">
-                <label className="form-label" htmlFor={ids.n}>Total shares (N)</label>
-                <input id={ids.n} className="form-input" type="number" min={Math.max(2, threshold)} max={16} value={shareCount} onChange={(e) => setShareCount(Number(e.target.value))} disabled={creating} />
-              </div>
+              {!formOpen ? (
+                <button
+                  type="button"
+                  className={`btn btn-sm ${kitRecord ? 'btn-secondary ks-glass-btn' : 'btn-primary'}`}
+                  onClick={() => setFormOpen(true)}
+                  disabled={kitRecord === undefined}
+                >
+                  <KeyRound size={14} aria-hidden="true" />
+                  <span>{kitRecord ? 'Replace' : 'Create kit'}</span>
+                </button>
+              ) : (
+                <button type="button" className="ks-icon-btn" onClick={() => setFormOpen(false)} aria-label="Cancel" title="Cancel">
+                  <X size={15} aria-hidden="true" />
+                </button>
+              )}
             </div>
+
+            {formOpen && (
+              <form onSubmit={create} className="ks-form">
+                {kitRecord && <p className="ks-muted">Creating a new kit invalidates your current one.</p>}
+                <details className="ks-advanced" open={mode === 'shamir'}>
+                  <summary>
+                    <ChevronDown size={14} aria-hidden="true" />
+                    <span>Advanced</span>
+                  </summary>
+                  <label className="ks-confirm" htmlFor={ids.split}>
+                    <input
+                      id={ids.split}
+                      type="checkbox"
+                      checked={mode === 'shamir'}
+                      onChange={(e) => setMode(e.target.checked ? 'shamir' : 'code')}
+                      disabled={creating}
+                    />
+                    <span>Split into shares for trusted people (M of N)</span>
+                  </label>
+                  {mode === 'shamir' && (
+                    <div className="ks-inline-row">
+                      <label className="ks-num" htmlFor={ids.m}>
+                        <input id={ids.m} className="form-input ks-input" type="number" min={2} max={shareCount} value={threshold} onChange={(e) => setThreshold(Number(e.target.value))} disabled={creating} />
+                        <span>required</span>
+                      </label>
+                      <span className="ks-muted">of</span>
+                      <label className="ks-num" htmlFor={ids.n}>
+                        <input id={ids.n} className="form-input ks-input" type="number" min={Math.max(2, threshold)} max={16} value={shareCount} onChange={(e) => setShareCount(Number(e.target.value))} disabled={creating} />
+                        <span>total shares</span>
+                      </label>
+                    </div>
+                  )}
+                </details>
+                <div className="ks-inline-row">
+                  <input
+                    id={ids.pw}
+                    className="form-input ks-input"
+                    type="password"
+                    autoComplete="current-password"
+                    placeholder="Confirm account password"
+                    aria-label="Confirm account password"
+                    value={password}
+                    onChange={(e) => setPassword(e.target.value)}
+                    required
+                    disabled={creating}
+                  />
+                  <button type="submit" className="btn btn-primary btn-sm" disabled={creating || !password || (mode === 'shamir' && !shamirValid)}>
+                    <span>{creating ? 'Creating…' : 'Generate'}</span>
+                  </button>
+                </div>
+              </form>
+            )}
+          </section>
+
+          {/* Sharing keypair: secondary */}
+          {!formOpen && (
+            <section className="ks-tile" aria-label="Sharing key">
+              <div className="ks-tile-head">
+                <span className="ks-tile-icon" aria-hidden="true">
+                  <KeyRound size={18} />
+                </span>
+                <div className="ks-tile-text">
+                  <h4 className="ks-tile-title">
+                    Sharing key
+                    <span className="ks-pill">v{sharingKeyVersion ?? '—'}</span>
+                  </h4>
+                  <p className="ks-muted">Existing shares are re-wrapped on rotation.</p>
+                </div>
+                <button
+                  type="button"
+                  className="ks-icon-btn"
+                  onClick={rotate}
+                  disabled={rotating}
+                  aria-label={rotating ? 'Rotating sharing keys' : 'Rotate sharing keys'}
+                  title="Rotate sharing keys"
+                >
+                  <RefreshCcw size={15} aria-hidden="true" className={rotating ? 'ks-spin' : undefined} />
+                </button>
+              </div>
+            </section>
           )}
-          <div className="form-group">
-            <label className="form-label" htmlFor={ids.pw}>Confirm account password</label>
-            <input id={ids.pw} className="form-input" type="password" autoComplete="current-password" value={password} onChange={(e) => setPassword(e.target.value)} required disabled={creating} />
-          </div>
-          <button
-            type="submit"
-            className="btn btn-primary btn-sm"
-            disabled={creating || !password || (mode === 'shamir' && !(threshold >= 2 && shareCount >= threshold && shareCount <= 16))}
-          >
-            <KeyRound size={14} aria-hidden="true" />
-            <span>{creating ? 'Creating…' : kitRecord ? 'Replace recovery kit' : 'Create recovery kit'}</span>
-          </button>
-        </form>
+        </div>
       )}
     </div>
   );
@@ -293,8 +368,13 @@ export const KeySecurityPanel: React.FC = () => {
   return (
     <details className="key-security-panel" open={!isVaultUnlocked && vaultLockReason === 'password_mismatch'}>
       <summary>
-        <KeyRound size={16} aria-hidden="true" />
-        <span>{isVaultUnlocked ? 'Key security & recovery' : 'Forgot the password your vault was created with? Recover with your kit'}</span>
+        <span className="ks-summary-icon" aria-hidden="true">
+          <KeyRound size={15} />
+        </span>
+        <span className="ks-summary-label">
+          {isVaultUnlocked ? 'Key security & recovery' : 'Forgot the password your vault was created with? Recover with your kit'}
+        </span>
+        <ChevronDown size={16} aria-hidden="true" className="ks-summary-chevron" />
       </summary>
       <div className="key-security-body">{isVaultUnlocked ? <ManageKeys /> : <RecoverVaultForm />}</div>
     </details>
