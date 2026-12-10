@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeEach, afterEach, vi } from 'vitest';
+import { loginBody, registrationBody, v2Registration } from '../helpers/v2Auth';
 import { ApiService, User } from '../../src/services/api';
 import { createApp } from '../../server';
 import { getDatabase } from '../../server/db';
@@ -399,11 +400,7 @@ describe('Logout & Session Teardown Security Lifecycle', () => {
     const regRes = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        username,
-        email: `${username}@test.com`,
-        password,
-      }),
+      body: JSON.stringify(registrationBody(username, `${username}@test.com`, await v2Registration(password))),
     });
     expect(regRes.status).toBe(201);
 
@@ -411,10 +408,7 @@ describe('Logout & Session Teardown Security Lifecycle', () => {
     const invalidLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        identifier: username,
-        password: 'WrongPassword!',
-      }),
+      body: JSON.stringify(await loginBody(baseUrl, username, 'WrongPassword!')),
     });
     expect(invalidLoginRes.status).toBe(401);
     const invalidJson = await invalidLoginRes.json();
@@ -424,10 +418,7 @@ describe('Logout & Session Teardown Security Lifecycle', () => {
     const validLoginRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        identifier: username,
-        password,
-      }),
+      body: JSON.stringify(await loginBody(baseUrl, username, password)),
     });
     expect(validLoginRes.status).toBe(200);
     const validJson = await validLoginRes.json();
@@ -476,10 +467,7 @@ describe('Logout & Session Teardown Security Lifecycle', () => {
     const reloginRes = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        identifier: username,
-        password,
-      }),
+      body: JSON.stringify(await loginBody(baseUrl, username, password)),
     });
     expect(reloginRes.status).toBe(200);
     const reloginJson = await reloginRes.json();

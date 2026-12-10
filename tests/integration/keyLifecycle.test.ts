@@ -13,7 +13,6 @@ import { encryptDocument, decryptAnyBlob } from '../../src/core/crypto/service';
 import { encryptFileChunked } from '../../src/core/envelope/chunkedEnvelope';
 import { exportKeyToHex, parseKeyFromInput, bytesToHex } from '../../src/core/crypto/keyUtils';
 import {
-  deriveMasterKek,
   exportKeyToJwk,
   generateSharingKeyPair,
   unwrapOwnerKeyWithKek,
@@ -22,6 +21,15 @@ import {
   wrapPrivateJwkWithKek,
 } from '../../src/core/crypto/sharingKeyUtils';
 import { combineRecoveryShares, openKekWithRecovery, parseRecoveryCode } from '../../src/core/recovery/recoveryKit';
+import { derivePasswordKeys, isArgon2 } from '../../src/core/crypto/passwordKdf';
+import { registrationBody, resetBody, v2Registration, vaultKek } from '../helpers/v2Auth';
+
+/** authKey for the signed-in account, as the browser derives it (for direct API calls). */
+async function authKeyFor(password: string): Promise<string> {
+  const { authKdf } = await api.getKeyParams();
+  if (!isArgon2(authKdf)) throw new Error('expected an upgraded account');
+  return (await derivePasswordKeys(password, authKdf)).authKey;
+}
 
 const PASSWORD = 'Lifecycle!Pass1';
 const NEW_PASSWORD = 'Lifecycle!Pass2';
@@ -32,16 +40,17 @@ let h: BrowserHarness;
 /** A second user operated with plain fetch: owns documents and shares them. */
 async function makeBob() {
   const username = uniq('bob');
+  const v2 = await v2Registration(PASSWORD);
   const reg = await realFetch(`${h.baseUrl}/api/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, email: `${username}@test.example`, password: PASSWORD }),
+    body: JSON.stringify(registrationBody(username, `${username}@test.example`, v2)),
   });
   const body = await reg.json();
   const cookie = reg.headers.getSetCookie().map((c) => c.split(';')[0]).join('; ');
   const headers = { 'Content-Type': 'application/json', Cookie: cookie, 'X-SecureBox-CSRF': body.csrfToken };
   const userId: string = body.user.id;
-  const kek = await deriveMasterKek(PASSWORD, userId);
+  const kek = await vaultKek(v2);
 
   async function shareNewDocument(recipientUsername: string, text: string, recipientKeyVersion?: number) {
     const bytes = new TextEncoder().encode(text);
@@ -99,7 +108,7 @@ async function resetPassword(email: string, newPassword: string) {
     const rp = await realFetch(`${h.baseUrl}/api/auth/reset-password`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token: devResetToken, newPassword }),
+      body: JSON.stringify(await resetBody(devResetToken, newPassword)),
     });
     expect(rp.status).toBe(200);
   } finally {
@@ -181,7 +190,7 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     expect(versions).toEqual([4, 4]);
   }, 120_000);
 
-  it('a recovery code restores the vault after a password reset and re-wraps every key', async () => {
+  it('a recovery code restores the vault after a password reset, and the same code keeps working', async () => {
     const bob = await makeBob();
     const carol = uniq('carol');
     await h.mount();
@@ -230,10 +239,12 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
 
     const result = await h.run((c) => c.recoverVault(NEW_PASSWORD, secret.slice()));
     expect(result.documents).toBe(1);
-    expect(result.newKit?.mode).toBe('code');
+    // The code restored the vault key itself; it is re-sealed under the new password, nothing else changes.
+    expect(result.newKit).toBeNull();
     await h.waitFor(() => h.ctx().isVaultUnlocked);
+    expect((getDatabase().prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(docId) as { wrapped_key_owner: string }).wrapped_key_owner).toBe(wrappedBefore);
 
-    // Everything opens under the new password's KEK.
+    // Everything opens with the vault key.
     const { documents } = await api.listDocuments();
     const hex = await unwrapOwnerKeyWithKek(documents.find((d) => d.id === docId)!.wrapped_key_owner, h.ctx().masterKek!, uid);
     expect(hex).toBe(docKeyHex);
@@ -242,11 +253,11 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     expect(new TextDecoder().decode(await out.downloadBlob.arrayBuffer())).toBe(new TextDecoder().decode(content));
     expect(await openShared(shared.documentId)).toBe('shared before reset');
 
-    // The old code is dead; the replacement opens the new kit.
-    const newKitRecord = await api.getRecoveryKit();
-    await expect(openKekWithRecovery(newKitRecord!.wrappedKek, secret, uid)).rejects.toThrow();
-    const newSecret = await parseRecoveryCode((result.newKit as { code: string }).code);
-    expect((await openKekWithRecovery(newKitRecord!.wrappedKek, newSecret, uid)).length).toBe(32);
+    // The written-down code is still valid (and now counts as confirmed): no new code to store.
+    const kitAfter = await api.getRecoveryKit();
+    expect(kitAfter).toMatchObject({ wrappedKek: stored!.wrappedKek, confirmed: true });
+    expect((await openKekWithRecovery(kitAfter!.wrappedKek, secret, uid)).length).toBe(32);
+    expect(h.ctx().pendingRecoveryKit).toBeNull();
 
     // A normal sign-in with the new password now unlocks directly.
     await h.run((c) => c.logout());
@@ -439,7 +450,14 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
 
     await expect(h.run((c) => c.startFreshVault('Wrong!Current1'))).rejects.toThrow(/Incorrect password/);
     // The server insists on the exact confirmation phrase, whatever the client does.
-    await expect(api.resetVault(NEW_PASSWORD, 'yes')).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 400);
+    const dummyWrap = (await v2Registration(NEW_PASSWORD)).vaultKeyWrap;
+    await expect(api.resetVault({ authKey: await authKeyFor(NEW_PASSWORD) }, 'yes', dummyWrap)).rejects.toSatisfy(
+      (e: unknown) => e instanceof ApiError && e.status === 400
+    );
+    // An upgraded account never accepts the raw password, even when it is the right one.
+    await expect(api.resetVault({ password: NEW_PASSWORD }, 'DELETE MY VAULT', dummyWrap)).rejects.toSatisfy(
+      (e: unknown) => e instanceof ApiError && e.status === 403
+    );
     expect((await api.listDocuments()).documents).toHaveLength(1);
 
     const r = await h.run((c) => c.startFreshVault(NEW_PASSWORD));
@@ -480,11 +498,11 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     // Server-side integrity: a re-key that omits a document is rejected atomically.
     const kp = await api.getMyKeypair();
     await expect(
-      api.rekeyVault({ password: PASSWORD, encryptedPrivateKey: kp!.encryptedPrivateKey, history: [], documents: [], recoveryKit: null })
+      api.rekeyVault({ credential: { authKey: await authKeyFor(PASSWORD) }, encryptedPrivateKey: kp!.encryptedPrivateKey, history: [], documents: [], recoveryKit: null })
     ).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 409);
     // A session alone cannot overwrite the vault's keys: the password is required.
     await expect(
-      api.rekeyVault({ password: 'Wrong!Pass9', encryptedPrivateKey: kp!.encryptedPrivateKey, history: [], documents: [], recoveryKit: null })
+      api.rekeyVault({ credential: { authKey: await authKeyFor('Wrong!Pass9') }, encryptedPrivateKey: kp!.encryptedPrivateKey, history: [], documents: [], recoveryKit: null })
     ).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 403);
     expect(await api.getRecoveryKit()).toMatchObject({ kind: 'shamir', threshold: 2, shareCount: 3 });
 
@@ -498,7 +516,9 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     await expect(combineRecoveryShares([shares[1]])).rejects.toThrow(/needs 2/);
     const secret = await combineRecoveryShares([shares[2], shares[0]]);
     const result = await h.run((c) => c.recoverVault(NEW_PASSWORD, secret));
-    expect(result.newKit).toMatchObject({ mode: 'shamir', threshold: 2 });
+    // The shares restored the vault key; they stay valid, so no new set has to be handed out.
+    expect(result.newKit).toBeNull();
+    expect(await api.getRecoveryKit()).toMatchObject({ kind: 'shamir', threshold: 2, shareCount: 3, confirmed: true });
     await h.waitFor(() => h.ctx().isVaultUnlocked);
 
     const { documents } = await api.listDocuments();

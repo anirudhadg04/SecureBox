@@ -1,3 +1,13 @@
+import type { Argon2Params, AuthKdf, VaultKeyWrap } from '../core/crypto/passwordKdf';
+
+/** Proof of the account password: authKey for upgraded accounts, the raw password only for legacy ones. */
+export type Credential = { authKey: string } | { password: string };
+
+export interface KeyParams {
+  authKdf: AuthKdf;
+  vaultKeyWrap: VaultKeyWrap | null;
+}
+
 export interface User {
   id: string;
   username: string;
@@ -19,6 +29,23 @@ export interface VaultDocument {
   created_at: number;
   updated_at: number;
   active_shares_count?: number;
+}
+
+/** A document in "Recently deleted": restorable until purge_at. */
+export interface DeletedDocument extends Omit<VaultDocument, 'sha256_ciphertext' | 'updated_at' | 'active_shares_count'> {
+  deleted_at: number;
+  purge_at: number;
+}
+
+export type RestorePointReason = 'vault_reset' | 'rekey' | 'vault_key_resealed' | 'recovery_kit_replaced' | 'restore';
+
+/** A previous state of the vault (or of its keys) kept for 7 days after an operation replaced it. */
+export interface RestorePoint {
+  id: string;
+  reason: RestorePointReason;
+  documentCount: number;
+  createdAt: number;
+  purgeAt: number;
 }
 
 export interface SharedDocumentItem {
@@ -176,19 +203,29 @@ export class ApiService {
   }
 
   // Auth endpoints
-  async register(username: string, email: string, password: string): Promise<{ user: User; csrfToken: string }> {
-    const data = await this.request<{ user: User; csrfToken: string }>('/api/auth/register', {
+  async register(
+    username: string,
+    email: string,
+    keys: { authKey: string; kdf: Argon2Params; vaultKeyWrap: VaultKeyWrap }
+  ): Promise<{ user: User; csrfToken: string; keyParams: KeyParams }> {
+    const data = await this.request<{ user: User; csrfToken: string; keyParams: KeyParams }>('/api/auth/register', {
       method: 'POST',
-      body: JSON.stringify({ username, email, password }),
+      body: JSON.stringify({ username, email, ...keys }),
     });
     this.csrfToken = data.csrfToken;
     return data;
   }
 
-  async login(identifier: string, password: string): Promise<{ user: User; csrfToken: string }> {
-    const data = await this.request<{ user: User; csrfToken: string }>('/api/auth/login', {
+  /** Argon2id parameters for an identifier (decoys for unknown ones), or legacy. */
+  async prelogin(identifier: string): Promise<AuthKdf> {
+    const data = await this.request<{ kdf: AuthKdf }>('/api/auth/prelogin', { method: 'POST', body: JSON.stringify({ identifier }) });
+    return data.kdf;
+  }
+
+  async login(identifier: string, credential: Credential): Promise<{ user: User; csrfToken: string; keyParams: KeyParams }> {
+    const data = await this.request<{ user: User; csrfToken: string; keyParams: KeyParams }>('/api/auth/login', {
       method: 'POST',
-      body: JSON.stringify({ identifier, password }),
+      body: JSON.stringify({ identifier, ...credential }),
     });
     this.csrfToken = data.csrfToken;
     return data;
@@ -220,15 +257,24 @@ export class ApiService {
     });
   }
 
-  async resetPassword(token: string, newPassword: string): Promise<{ message: string }> {
+  async resetPassword(token: string, keys: { authKey: string; kdf: Argon2Params }): Promise<{ message: string }> {
     return this.request<{ message: string }>('/api/auth/reset-password', {
       method: 'POST',
-      body: JSON.stringify({ token, newPassword }),
+      body: JSON.stringify({ token, ...keys }),
     });
   }
 
+  async getKeyParams(): Promise<KeyParams> {
+    return this.request<KeyParams>('/api/auth/key-params');
+  }
+
+  /** One-time move of a legacy account to authKey sign-in. */
+  async upgradeAuth(payload: { password: string; authKey: string; kdf: Argon2Params }): Promise<KeyParams> {
+    return this.request<KeyParams>('/api/auth/upgrade-auth', { method: 'POST', body: JSON.stringify(payload) });
+  }
+
   // Document Vault endpoints
-  async listDocuments(): Promise<{ documents: VaultDocument[]; usageBytes: number; quotaBytes: number }> {
+  async listDocuments(): Promise<{ documents: VaultDocument[]; usageBytes: number; quotaBytes: number; hiddenBytes?: number }> {
     return this.request('/api/documents');
   }
 
@@ -272,8 +318,17 @@ export class ApiService {
     return this.request<Blob>(`/api/documents/${docId}/download`);
   }
 
-  async deleteDocument(docId: string): Promise<{ message: string }> {
+  /** Moves the document to Recently deleted (restorable for 7 days). */
+  async deleteDocument(docId: string): Promise<{ message: string; purgeAt?: number }> {
     return this.request(`/api/documents/${docId}`, { method: 'DELETE' });
+  }
+
+  async listDeletedDocuments(): Promise<{ documents: DeletedDocument[] }> {
+    return this.request('/api/documents/deleted');
+  }
+
+  async restoreDocument(docId: string): Promise<void> {
+    await this.request(`/api/documents/${docId}/restore`, { method: 'POST' });
   }
 
   async updateDocumentWrappedKey(docId: string, wrappedKeyOwner: string): Promise<{ message: string }> {
@@ -324,9 +379,9 @@ export class ApiService {
     });
   }
 
-  async verifyPassword(password: string): Promise<boolean> {
+  async verifyPassword(credential: Credential): Promise<boolean> {
     try {
-      await this.request('/api/auth/verify-password', { method: 'POST', body: JSON.stringify({ password }) });
+      await this.request('/api/auth/verify-password', { method: 'POST', body: JSON.stringify(credential) });
       return true;
     } catch (err) {
       if (err instanceof ApiError && err.status === 403) return false;
@@ -367,19 +422,35 @@ export class ApiService {
   }
 
   async rekeyVault(payload: {
-    /** Current account password; the server refuses the re-key without it. */
-    password: string;
+    /** Current account credential; the server refuses the re-key without it. */
+    credential: Credential;
+    /** Moves the vault to a new random vault key sealed under the current password. */
+    vaultKeyWrap?: VaultKeyWrap;
     encryptedPrivateKey: string | null;
     history: Array<{ keyVersion: number; encryptedPrivateKey: string }>;
     documents: Array<{ id: string; wrappedKeyOwner: string }>;
     recoveryKit: { wrappedKek: string; kind: 'code' | 'shamir'; threshold?: number; shareCount?: number } | null;
   }): Promise<{ message: string }> {
-    return this.request('/api/recovery/rekey', { method: 'POST', body: JSON.stringify(payload) });
+    const { credential, ...rest } = payload;
+    return this.request('/api/recovery/rekey', { method: 'POST', body: JSON.stringify({ ...credential, ...rest }) });
   }
 
-  /** Deletes every document and key in the caller's vault. Last resort; see /api/recovery/reset-vault. */
-  async resetVault(password: string, confirm: string): Promise<{ documents: number }> {
-    return this.request('/api/recovery/reset-vault', { method: 'POST', body: JSON.stringify({ password, confirm }) });
+  /** Starts an empty vault; the old one becomes a restore point for 7 days. See /api/recovery/reset-vault. */
+  async resetVault(credential: Credential, confirm: string, vaultKeyWrap: VaultKeyWrap | null): Promise<{ documents: number }> {
+    return this.request('/api/recovery/reset-vault', { method: 'POST', body: JSON.stringify({ ...credential, confirm, vaultKeyWrap }) });
+  }
+
+  /** Re-seals the unchanged vault key under the current password (after recovery). */
+  async putVaultKeyWrap(credential: Credential, vaultKeyWrap: VaultKeyWrap): Promise<void> {
+    await this.request('/api/recovery/vault-key-wrap', { method: 'PUT', body: JSON.stringify({ ...credential, vaultKeyWrap }) });
+  }
+
+  async listRestorePoints(): Promise<RestorePoint[]> {
+    return (await this.request<{ archives: RestorePoint[] }>('/api/recovery/archives')).archives;
+  }
+
+  async restoreRestorePoint(credential: Credential, id: string): Promise<{ documents: number }> {
+    return this.request(`/api/recovery/archives/${encodeURIComponent(id)}/restore`, { method: 'POST', body: JSON.stringify(credential) });
   }
 
   async shareDocument(payload: {

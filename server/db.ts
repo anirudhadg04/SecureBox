@@ -154,11 +154,41 @@ export function initSchema(db: Database.Database): void {
   `);
 
   migrateAddColumn(db, 'document_shares', 'recipient_key_version', 'INTEGER NOT NULL DEFAULT 1');
+  // v2 credentials: Argon2id parameters for the authKey (NULL = legacy raw-password account) and
+  // the random vault key sealed under the browser-only passwordKey (NULL = legacy password-derived KEK).
+  migrateAddColumn(db, 'users', 'auth_kdf', 'TEXT');
+  migrateAddColumn(db, 'users', 'vault_key_wrap', 'TEXT');
+  db.exec(`CREATE TABLE IF NOT EXISTS server_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+
   // A kit counts as protection only once the user confirms they stored the code. Kits that existed
   // before this column were created through an explicit, confirmed flow, so mark them confirmed.
   if (migrateAddColumn(db, 'recovery_kits', 'confirmed_at', 'INTEGER')) {
     db.exec(`UPDATE recovery_kits SET confirmed_at = created_at WHERE confirmed_at IS NULL`);
   }
+
+  // Retention: nothing destructive happens at once. A deleted document is hidden (deleted_at) and a
+  // reset vault is moved into an archive (archive_id); key material an operation overwrites is
+  // snapshotted in vault_archives. All of it can be restored for 7 days, then it is purged.
+  migrateAddColumn(db, 'documents', 'deleted_at', 'INTEGER');
+  migrateAddColumn(db, 'documents', 'archive_id', 'TEXT');
+  migrateAddColumn(db, 'document_shares', 'archive_id', 'TEXT');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS vault_archives (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      reason TEXT NOT NULL,
+      snapshot TEXT NOT NULL,
+      document_count INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      purge_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_vault_archives_user ON vault_archives(user_id);
+    CREATE INDEX IF NOT EXISTS idx_vault_archives_purge ON vault_archives(purge_at);
+    CREATE INDEX IF NOT EXISTS idx_documents_archive ON documents(archive_id);
+    CREATE INDEX IF NOT EXISTS idx_documents_deleted ON documents(deleted_at);
+    CREATE INDEX IF NOT EXISTS idx_shares_archive ON document_shares(archive_id);
+  `);
 }
 
 /** Idempotent ALTER TABLE ADD COLUMN for databases created before a column existed. */

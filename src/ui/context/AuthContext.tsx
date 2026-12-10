@@ -1,10 +1,20 @@
 import React, { createContext, useContext, useEffect, useState } from 'react';
-import { api, User } from '../../services/api';
+import { api, Credential, KeyParams, User } from '../../services/api';
+import {
+  derivePasswordKeys,
+  generateVaultKeyBytes,
+  isArgon2,
+  newArgon2Params,
+  PasswordKeys,
+  sameKdf,
+  unwrapVaultKey,
+  VaultKeyWrap,
+  wrapVaultKey,
+} from '../../core/crypto/passwordKdf';
 import {
   generateSharingKeyPair,
   exportKeyToJwk,
   importPrivateJwk,
-  deriveMasterKek,
   deriveMasterKekBytes,
   importMasterKekBytes,
   wrapPrivateJwkWithKek,
@@ -74,6 +84,8 @@ interface AuthContextType {
   clearLogoutNotice: () => void;
   login: (identifier: string, password: string) => Promise<void>;
   register: (username: string, email: string, password: string) => Promise<void>;
+  /** Completes an emailed password reset; derives the new credentials in the browser. */
+  completePasswordReset: (token: string, newPassword: string) => Promise<void>;
   logout: () => Promise<LogoutResult>;
   teardownSession: (notice?: string | null) => void;
   sharingPrivateKey: CryptoKey | null;
@@ -101,8 +113,10 @@ interface AuthContextType {
   recoverVault: (currentPassword: string, recoverySecret: Uint8Array) => Promise<{ documents: number; newKit: RecoveryKitOutput | null }>;
   /** Re-seals a vault still locked under the pre-reset password so the current password opens it. */
   migrateFromPreviousPassword: (previousPassword: string, currentPassword: string) => Promise<{ documents: number }>;
-  /** Last resort: deletes the unreadable vault and starts an empty one under the current password. */
+  /** Last resort: starts an empty vault; the unreadable one is kept as a restore point for 7 days. */
   startFreshVault: (currentPassword: string) => Promise<{ deletedDocuments: number }>;
+  /** Brings back a restore point (an earlier vault or replaced keys). `unlocked`: the password opened it. */
+  restoreRestorePoint: (password: string, id: string) => Promise<{ documents: number; unlocked: boolean }>;
 }
 
 const AuthContext = createContext<AuthContextType | undefined>(undefined);
@@ -173,6 +187,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setMasterKek(null);
     setVaultLockReason(null);
     setPendingRecoveryKit(null);
+    keyParamsRef.current = null;
     void clearVaultKek();
     setSessionEpoch((prev) => prev + 1);
     api.setCsrfToken(null);
@@ -219,7 +234,6 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  /** Only treats the vault as unlocked if `kek` opens our keys; remembers it for this browser session. */
   /**
    * `persist`: store the key for this browser session. Only a fresh unlock (password or recovery)
    * stores it; restoring a stored key must not re-store it, or reloads would reset its lifetime.
@@ -233,29 +247,90 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     return true;
   };
 
-  const unlockWith = async (password: string, uid: string): Promise<boolean> =>
-    unlockWithKek(await deriveMasterKek(password, uid), uid);
+  /** The account's KDF parameters and sealed vault key; cached for the session, cleared on teardown. */
+  const keyParamsRef = React.useRef<KeyParams | null>(null);
+  const getKeyParams = async (fresh = false): Promise<KeyParams> => {
+    if (fresh || !keyParamsRef.current) keyParamsRef.current = await api.getKeyParams();
+    return keyParamsRef.current;
+  };
 
   /**
-   * Accounts without a recovery kit are one password reset away from losing everything, so issue
-   * one (shown once, app-wide) whenever we hold a password that is known to open the vault.
+   * Proof of `password` for the server: authKey derived with the account's parameters, or the raw
+   * password only while the account is still legacy. `derived` is reused when its parameters match.
    */
-  const issueKitIfMissing = async (password: string, uid: string): Promise<void> => {
+  const credentialFor = async (password: string, derived?: PasswordKeys | null): Promise<{ credential: Credential; keys: PasswordKeys | null }> => {
+    const { authKdf } = await getKeyParams();
+    if (!isArgon2(authKdf)) return { credential: { password }, keys: null };
+    const keys = derived && sameKdf(derived.kdf, authKdf) ? derived : await derivePasswordKeys(password, authKdf);
+    return { credential: { authKey: keys.authKey }, keys };
+  };
+
+  const isAccountPassword = async (password: string, derived?: PasswordKeys | null): Promise<boolean> => {
+    try {
+      return await api.verifyPassword((await credentialFor(password, derived)).credential);
+    } catch {
+      return false;
+    }
+  };
+
+  /** Moves a legacy account to authKey sign-in (the server verifies the legacy password). */
+  const upgradeAuthIfLegacy = async (password: string): Promise<PasswordKeys | null> => {
+    const kp = await getKeyParams();
+    if (isArgon2(kp.authKdf)) return null;
+    const keys = await derivePasswordKeys(password, newArgon2Params());
+    keyParamsRef.current = await api.upgradeAuth({ password, authKey: keys.authKey, kdf: keys.kdf });
+    return keys;
+  };
+
+  /**
+   * Opens the key that protects the vault with `password`: the random vault key for v2 vaults,
+   * or the password-derived KEK for legacy ones (valid only if it opens our sharing key).
+   * Returns raw bytes the caller must zero, or null if this password does not open the vault.
+   */
+  const openVaultKeyBytes = async (
+    password: string,
+    uid: string,
+    kp: KeyParams,
+    derived?: PasswordKeys | null
+  ): Promise<{ bytes: Uint8Array; legacy: boolean } | null> => {
+    if (kp.vaultKeyWrap) {
+      const wrap = kp.vaultKeyWrap;
+      try {
+        const keys = derived && sameKdf(derived.kdf, wrap.kdf) ? derived : await derivePasswordKeys(password, wrap.kdf);
+        return { bytes: await unwrapVaultKey(wrap, keys), legacy: false };
+      } catch {
+        return null;
+      }
+    }
+    const bytes = await deriveMasterKekBytes(password, uid);
+    try {
+      const keypair = await api.getMyKeypair();
+      if (keypair) await unwrapPrivateJwkWithKek(keypair.encryptedPrivateKey, await importMasterKekBytes(bytes), uid);
+      return { bytes, legacy: true };
+    } catch {
+      bytes.fill(0);
+      return null;
+    }
+  };
+
+  /**
+   * Accounts without an active recovery kit are one password reset away from losing everything,
+   * so issue one (shown once, app-wide) whenever we hold the key that protects the vault.
+   * Takes ownership of `vaultKeyBytes` and zeroes them.
+   */
+  const issueKitIfMissing = async (vaultKeyBytes: Uint8Array, uid: string): Promise<void> => {
     try {
       const existing = await api.getRecoveryKit();
       // A confirmed kit, or one another tab is showing right now, needs nothing from us.
       if (existing && (existing.confirmed || Date.now() - existing.createdAt < 10 * 60 * 1000)) return;
-      const kekBytes = await deriveMasterKekBytes(password, uid);
-      try {
-        const { record, output } = await buildRecoveryKit(kekBytes, uid, { mode: 'code' });
-        // ifAbsent makes the server the arbiter: if two tabs race, only one code is ever shown.
-        if (!(await api.saveRecoveryKit(record, { ifAbsent: true }))) return;
-        if (userRef.current?.id === uid) setPendingRecoveryKit(output, record.wrappedKek);
-      } finally {
-        kekBytes.fill(0);
-      }
+      const { record, output } = await buildRecoveryKit(vaultKeyBytes, uid, { mode: 'code' });
+      // ifAbsent makes the server the arbiter: if two tabs race, only one code is ever shown.
+      if (!(await api.saveRecoveryKit(record, { ifAbsent: true }))) return;
+      if (userRef.current?.id === uid) setPendingRecoveryKit(output, record.wrappedKek);
     } catch {
       // Non-fatal: one can still be created from Security & recovery.
+    } finally {
+      vaultKeyBytes.fill(0);
     }
   };
 
@@ -265,20 +340,122 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     setPendingKit(null);
   };
 
+  /**
+   * Moves a legacy vault (keys under a password-derived KEK) to a fresh random vault key sealed
+   * under the current password, in one atomic, password-verified server swap, with a new
+   * recovery kit (the old one sealed the legacy KEK). Upgrades the sign-in first if needed.
+   */
+  const migrateLegacyVault = async (
+    oldKekBytes: Uint8Array,
+    currentPassword: string,
+    uid: string,
+    kitOptions: RecoveryKitOptions,
+    derived?: PasswordKeys | null
+  ): Promise<{ documents: number; newKit: RecoveryKitOutput }> => {
+    const upgraded = await upgradeAuthIfLegacy(currentPassword);
+    const { credential, keys } = await credentialFor(currentPassword, upgraded ?? derived);
+    if (!keys) throw new Error('Could not upgrade this account. Please try again.');
+    const vaultKey = generateVaultKeyBytes();
+    try {
+      const oldKek = await importMasterKekBytes(oldKekBytes);
+      const newKek = await importMasterKekBytes(vaultKey);
+      const current = masterKekRef.current;
+
+      // Everything must open with the old key (or, for items made since, the key in use now).
+      const rewrap = async <T,>(open: (k: CryptoKey) => Promise<T>, seal: (v: T) => Promise<string>, label: string): Promise<string> => {
+        for (const k of current && current !== oldKek ? [oldKek, current] : [oldKek]) {
+          try {
+            return await seal(await open(k));
+          } catch {
+            // try the next candidate
+          }
+        }
+        throw new Error(`Could not open ${label} with the recovered key. Nothing was changed.`);
+      };
+
+      const keypair = await api.getMyKeypair();
+      const encryptedPrivateKey = keypair
+        ? await rewrap((k) => unwrapPrivateJwkWithKek(keypair.encryptedPrivateKey, k, uid), (jwk) => wrapPrivateJwkWithKek(jwk, newKek, uid), 'your sharing key')
+        : null;
+
+      const { keys: retired } = keypair ? await api.getKeypairHistory() : { keys: [] };
+      const history = [];
+      for (const r of retired) {
+        history.push({
+          keyVersion: r.keyVersion,
+          encryptedPrivateKey: await rewrap(
+            (k) => unwrapPrivateJwkWithKek(r.encryptedPrivateKey, k, uid),
+            (jwk) => wrapPrivateJwkWithKek(jwk, newKek, uid),
+            `retired sharing key v${r.keyVersion}`
+          ),
+        });
+      }
+
+      // Recently deleted documents too: they must stay readable if restored.
+      const [{ documents: live }, { documents: deleted }] = await Promise.all([api.listDocuments(), api.listDeletedDocuments()]);
+      const docs = [...live, ...deleted];
+      const documents = [];
+      for (const d of docs) {
+        documents.push({
+          id: d.id,
+          wrappedKeyOwner: await rewrap((k) => unwrapOwnerKeyWithKek(d.wrapped_key_owner, k, uid), (hex) => wrapOwnerKeyWithKek(hex, newKek, uid), `"${d.name}"`),
+        });
+      }
+
+      const vaultKeyWrap = await wrapVaultKey(vaultKey, keys);
+      const { record, output } = await buildRecoveryKit(vaultKey, uid, kitOptions);
+      await api.rekeyVault({ credential, vaultKeyWrap, encryptedPrivateKey, history, documents, recoveryKit: record });
+      keyParamsRef.current = { ...(await getKeyParams()), vaultKeyWrap };
+
+      retiredKeysRef.current = new Map();
+      await unlockWithKek(newKek, uid);
+      setPendingRecoveryKit(output, record.wrappedKek);
+      return { documents: documents.length, newKit: output };
+    } finally {
+      vaultKey.fill(0);
+    }
+  };
+
+  /**
+   * Unlocks with `password`. When the password is also the account password, a legacy vault is
+   * moved to a random vault key on the spot; otherwise a recovery code is issued if none is active.
+   * Returns false if this password does not open the vault.
+   */
+  const unlockWithPassword = async (
+    password: string,
+    uid: string,
+    opts: { accountPasswordKnown?: boolean; derived?: PasswordKeys | null } = {}
+  ): Promise<boolean> => {
+    const opened = await openVaultKeyBytes(password, uid, await getKeyParams(), opts.derived);
+    if (!opened) return false;
+    try {
+      if (!(await unlockWithKek(await importMasterKekBytes(opened.bytes), uid))) return false;
+      if (opened.legacy && (opts.accountPasswordKnown || (await isAccountPassword(password, opts.derived)))) {
+        try {
+          await migrateLegacyVault(opened.bytes, password, uid, { mode: 'code' }, opts.derived);
+          return true;
+        } catch {
+          // Stays on the legacy key for now; the next unlock retries. The vault is open either way.
+        }
+      }
+      void issueKitIfMissing(opened.bytes.slice(), uid);
+      return true;
+    } finally {
+      opened.bytes.fill(0);
+    }
+  };
+
   const unlockVault = async (password: string): Promise<void> => {
     const currentUser = userRef.current;
     if (!currentUser) {
       throw new Error('You must be signed in to unlock your vault.');
     }
-    if (await unlockWith(password, currentUser.id)) {
-      // This password opens the vault, so a kit sealed from it restores the vault even if it is not
-      // the account password any more (recovery then moves everything to the account password).
-      void issueKitIfMissing(password, currentUser.id);
-      return;
-    }
+    if (await unlockWithPassword(password, currentUser.id)) return;
+    // Another tab may have re-sealed the vault key or changed the password since we cached them.
+    const cached = JSON.stringify(keyParamsRef.current);
+    if (JSON.stringify(await getKeyParams(true).catch(() => null)) !== cached && (await unlockWithPassword(password, currentUser.id))) return;
     // Tell a typo apart from a vault still sealed under a pre-reset password.
-    const isAccountPassword = await api.verifyPassword(password).catch(() => false);
-    if (isAccountPassword) {
+    if (await isAccountPassword(password)) {
       setVaultLockReason('password_mismatch');
       throw new VaultUnlockError('password_mismatch', 'Your vault is still protected by your previous password.');
     }
@@ -386,158 +563,137 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
 
   const createRecoveryKit: AuthContextType['createRecoveryKit'] = async (password, options) => {
     const { uid } = requireUnlocked();
-    if (!(await api.verifyPassword(password))) throw new Error('Incorrect password.');
-    const kekBytes = await deriveMasterKekBytes(password, uid);
+    if (!(await isAccountPassword(password))) throw new Error('Incorrect password.');
+    // The kit must seal the key that actually protects the vault, or it would be useless.
+    const opened = await openVaultKeyBytes(password, uid, await getKeyParams(true));
+    if (!opened) throw new Error('This password does not match the key that protects your vault. Recover your vault first.');
     try {
-      // The password must reproduce the KEK that actually wraps our keys, or the kit would be useless.
-      const existing = await api.getMyKeypair();
-      if (existing) {
-        await unwrapPrivateJwkWithKek(existing.encryptedPrivateKey, await importMasterKekBytes(kekBytes), uid).catch(() => {
-          throw new Error('This password does not match the key that protects your vault. Recover your vault first.');
-        });
-      }
-      const { record, output } = await buildRecoveryKit(kekBytes, uid, options);
+      const { record, output } = await buildRecoveryKit(opened.bytes, uid, options);
       await api.saveRecoveryKit(record);
       // Shown app-wide; the kit counts as active only after the user confirms storing it.
       setPendingRecoveryKit(output, record.wrappedKek);
       return output;
     } finally {
-      kekBytes.fill(0);
+      opened.bytes.fill(0);
     }
   };
 
   /**
-   * Re-wraps every stored key from `oldKekBytes` to the KEK of `currentPassword` in one atomic
-   * server swap, together with a fresh recovery kit (the old one, if any, seals the old KEK).
+   * Re-seals the vault key (unchanged) under the current password: the recovery kit stays valid
+   * because it seals the vault key itself, and no document key has to change.
    */
-  const rekeyFromOldKek = async (
-    oldKekBytes: Uint8Array,
-    currentPassword: string,
-    kitOptions: RecoveryKitOptions
-  ): Promise<{ documents: number; newKit: RecoveryKitOutput }> => {
-    const uid = userRef.current?.id;
-    if (!uid) throw new Error('You must be signed in to recover your vault.');
-    const newKekBytes = await deriveMasterKekBytes(currentPassword, uid);
-    try {
-      const oldKek = await importMasterKekBytes(oldKekBytes);
-      const newKek = await importMasterKekBytes(newKekBytes);
+  const resealVaultKey = async (vaultKey: Uint8Array, currentPassword: string, uid: string): Promise<void> => {
+    const { credential, keys } = await credentialFor(currentPassword);
+    if (!keys) throw new Error('Could not update this account. Please try again.');
+    const vaultKeyWrap: VaultKeyWrap = await wrapVaultKey(vaultKey, keys);
+    await api.putVaultKeyWrap(credential, vaultKeyWrap);
+    keyParamsRef.current = { ...(await getKeyParams()), vaultKeyWrap };
+    retiredKeysRef.current = new Map();
+    if (!(await unlockWithKek(await importMasterKekBytes(vaultKey), uid))) throw new Error('Your vault key was restored but could not be opened.');
+  };
 
-      // Items created after the reset may already be under the new KEK; keep those as they are.
-      const rewrap = async <T,>(open: (k: CryptoKey) => Promise<T>, seal: (v: T) => Promise<string>, original: string, label: string): Promise<string> => {
-        try {
-          return await seal(await open(oldKek));
-        } catch {
-          try {
-            await open(newKek);
-            return original;
-          } catch {
-            throw new Error(`Could not open ${label} with the recovered key. Nothing was changed.`);
-          }
-        }
-      };
-
-      const keypair = await api.getMyKeypair();
-      const encryptedPrivateKey = keypair
-        ? await rewrap(
-            (k) => unwrapPrivateJwkWithKek(keypair.encryptedPrivateKey, k, uid),
-            (jwk) => wrapPrivateJwkWithKek(jwk, newKek, uid),
-            keypair.encryptedPrivateKey,
-            'your sharing key'
-          )
-        : null;
-
-      const { keys: retired } = keypair ? await api.getKeypairHistory() : { keys: [] };
-      const history = [];
-      for (const r of retired) {
-        history.push({
-          keyVersion: r.keyVersion,
-          encryptedPrivateKey: await rewrap(
-            (k) => unwrapPrivateJwkWithKek(r.encryptedPrivateKey, k, uid),
-            (jwk) => wrapPrivateJwkWithKek(jwk, newKek, uid),
-            r.encryptedPrivateKey,
-            `retired sharing key v${r.keyVersion}`
-          ),
-        });
-      }
-
-      const { documents: docs } = await api.listDocuments();
-      const documents = [];
-      for (const d of docs) {
-        documents.push({
-          id: d.id,
-          wrappedKeyOwner: await rewrap(
-            (k) => unwrapOwnerKeyWithKek(d.wrapped_key_owner, k, uid),
-            (hex) => wrapOwnerKeyWithKek(hex, newKek, uid),
-            d.wrapped_key_owner,
-            `"${d.name}"`
-          ),
-        });
-      }
-
-      const { record, output } = await buildRecoveryKit(newKekBytes, uid, kitOptions);
-      await api.rekeyVault({ password: currentPassword, encryptedPrivateKey, history, documents, recoveryKit: record });
-
-      retiredKeysRef.current = new Map();
-      await unlockWith(currentPassword, uid);
-      // Old codes are now void; make sure the replacement is shown wherever recovery was started.
-      setPendingRecoveryKit(output, record.wrappedKek);
-      return { documents: documents.length, newKit: output };
-    } finally {
-      newKekBytes.fill(0);
-    }
+  /** Checks that `key` opens our sharing key (when we have one) before trusting it. */
+  const keyOpensVault = async (key: Uint8Array, uid: string): Promise<boolean> => {
+    const keypair = await api.getMyKeypair();
+    if (!keypair) return true;
+    return unwrapPrivateJwkWithKek(keypair.encryptedPrivateKey, await importMasterKekBytes(key), uid).then(
+      () => true,
+      () => false
+    );
   };
 
   const recoverVault: AuthContextType['recoverVault'] = async (currentPassword, recoverySecret) => {
     const uid = userRef.current?.id;
     if (!uid) throw new Error('You must be signed in to recover your vault.');
-    // Verify first: re-keying under a mistyped password would lock the vault for good.
-    if (!(await api.verifyPassword(currentPassword))) throw new Error('Incorrect account password.');
+    // Verify first: re-sealing under a mistyped password would lock the vault for good.
+    if (!(await isAccountPassword(currentPassword))) throw new Error('Incorrect account password.');
+    await upgradeAuthIfLegacy(currentPassword);
 
     const kit = await api.getRecoveryKit();
     if (!kit) throw new Error('No recovery kit exists for this account.');
-    const oldKekBytes = await openKekWithRecovery(kit.wrappedKek, recoverySecret, uid);
+    const recovered = await openKekWithRecovery(kit.wrappedKek, recoverySecret, uid);
     try {
+      if (!(await keyOpensVault(recovered, uid))) throw new Error('This recovery code does not match your vault.');
+      const kp = await getKeyParams(true);
+      if (kp.vaultKeyWrap) {
+        await resealVaultKey(recovered, currentPassword, uid);
+        // The code just worked, so it was clearly stored: count the kit as active.
+        await api.confirmRecoveryKit(kit.wrappedKek).catch(() => {});
+        const { documents } = await api.listDocuments();
+        return { documents: documents.length, newKit: null };
+      }
       const options: RecoveryKitOptions =
         kit.kind === 'shamir' && kit.threshold && kit.shareCount
           ? { mode: 'shamir', threshold: kit.threshold, shareCount: kit.shareCount }
           : { mode: 'code' };
-      return await rekeyFromOldKek(oldKekBytes, currentPassword, options);
+      return await migrateLegacyVault(recovered, currentPassword, uid, options);
     } finally {
-      oldKekBytes.fill(0);
+      recovered.fill(0);
     }
   };
 
   const migrateFromPreviousPassword: AuthContextType['migrateFromPreviousPassword'] = async (previousPassword, currentPassword) => {
     const uid = userRef.current?.id;
     if (!uid) throw new Error('You must be signed in.');
-    if (!(await api.verifyPassword(currentPassword))) throw new Error('Incorrect current password.');
-    const oldKekBytes = await deriveMasterKekBytes(previousPassword, uid);
+    if (!(await isAccountPassword(currentPassword))) throw new Error('Incorrect current password.');
+    await upgradeAuthIfLegacy(currentPassword);
+    // Prove the previous password really opens the vault before changing anything.
+    const opened = await openVaultKeyBytes(previousPassword, uid, await getKeyParams(true));
+    if (!opened) throw new Error("That isn't the password your vault was locked with.");
     try {
-      // Prove the previous password really opens the vault before changing anything.
-      const keypair = await api.getMyKeypair();
-      if (keypair) {
-        const ok = await unwrapPrivateJwkWithKek(keypair.encryptedPrivateKey, await importMasterKekBytes(oldKekBytes), uid).then(
-          () => true,
-          () => false
-        );
-        if (!ok) throw new Error("That isn't the password your vault was locked with.");
+      if (!opened.legacy) {
+        await resealVaultKey(opened.bytes, currentPassword, uid);
+        void issueKitIfMissing(opened.bytes.slice(), uid);
+        const { documents } = await api.listDocuments();
+        return { documents: documents.length };
       }
-      const { documents } = await rekeyFromOldKek(oldKekBytes, currentPassword, { mode: 'code' });
+      const { documents } = await migrateLegacyVault(opened.bytes, currentPassword, uid, { mode: 'code' });
       return { documents };
     } finally {
-      oldKekBytes.fill(0);
+      opened.bytes.fill(0);
     }
+  };
+
+  /**
+   * Swaps a restore point back in, then reopens the vault with `password` if the restored key
+   * opens with it; otherwise the lock screen offers recovery (code or previous password).
+   */
+  const restoreRestorePoint: AuthContextType['restoreRestorePoint'] = async (password, id) => {
+    const uid = userRef.current?.id;
+    if (!uid) throw new Error('You must be signed in.');
+    if (!(await isAccountPassword(password))) throw new Error('Incorrect password.');
+    const { credential } = await credentialFor(password);
+    const { documents } = await api.restoreRestorePoint(credential, id);
+    await getKeyParams(true);
+    lockVaultWith({ broadcast: true, clearStore: true });
+    const unlocked = await unlockWithPassword(password, uid, { accountPasswordKnown: true });
+    if (!unlocked) setVaultLockReason('password_mismatch');
+    return { documents, unlocked };
   };
 
   const startFreshVault: AuthContextType['startFreshVault'] = async (currentPassword) => {
     const uid = userRef.current?.id;
     if (!uid) throw new Error('You must be signed in.');
-    const { documents } = await api.resetVault(currentPassword, RESET_VAULT_CONFIRMATION);
-    retiredKeysRef.current = new Map();
-    // No keypair exists now, so unlocking creates a new one under the current password.
-    if (!(await unlockWith(currentPassword, uid))) throw new Error('Your vault was cleared, but a new one could not be created. Reload and sign in again.');
-    await issueKitIfMissing(currentPassword, uid);
-    return { deletedDocuments: documents };
+    await upgradeAuthIfLegacy(currentPassword).catch(() => {
+      throw new Error('Incorrect password.');
+    });
+    const { credential, keys } = await credentialFor(currentPassword);
+    if (!keys) throw new Error('Could not update this account. Please try again.');
+    const vaultKey = generateVaultKeyBytes();
+    try {
+      const vaultKeyWrap = await wrapVaultKey(vaultKey, keys);
+      const { documents } = await api.resetVault(credential, RESET_VAULT_CONFIRMATION, vaultKeyWrap);
+      keyParamsRef.current = { ...(await getKeyParams()), vaultKeyWrap };
+      retiredKeysRef.current = new Map();
+      // No keypair exists now, so unlocking creates a new one under the new vault key.
+      if (!(await unlockWithKek(await importMasterKekBytes(vaultKey), uid))) {
+        throw new Error('Your vault was cleared, but a new one could not be created. Reload and sign in again.');
+      }
+      await issueKitIfMissing(vaultKey.slice(), uid);
+      return { deletedDocuments: documents };
+    } finally {
+      vaultKey.fill(0);
+    }
   };
 
   useEffect(() => {
@@ -588,41 +744,64 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       teardownSession(null);
     }
 
-    const res = await api.login(identifier, password);
+    // Derive authKey in the browser; only accounts not yet upgraded still send the password, once.
+    const authKdf = await api.prelogin(identifier);
+    let derived: PasswordKeys | null = isArgon2(authKdf) ? await derivePasswordKeys(password, authKdf) : null;
+    const res = await api.login(identifier, derived ? { authKey: derived.authKey } : { password });
     if (opId !== authOpIdRef.current) return; // Stale request, discard
 
     setUser(res.user);
     userRef.current = res.user;
+    keyParamsRef.current = res.keyParams;
     setAuthState('authenticated');
     setSessionEpoch((prev) => prev + 1);
-    if (!(await unlockWith(password, res.user.id))) {
+    if (!isArgon2(res.keyParams.authKdf)) {
+      // Legacy account: move it to authKey sign-in now, so the password is never sent again.
+      derived = await upgradeAuthIfLegacy(password).catch(() => null);
+    }
+    if (!(await unlockWithPassword(password, res.user.id, { accountPasswordKnown: true, derived }))) {
       // The account password is right (the server just accepted it), so the vault predates a reset.
       setVaultLockReason('password_mismatch');
-      return;
     }
-    void issueKitIfMissing(password, res.user.id);
   };
 
   const register = async (username: string, email: string, password: string) => {
+    if (password.length < 8 || password.length > 128) throw new Error('Password must be between 8 and 128 characters.');
     const opId = ++authOpIdRef.current;
 
     if (userRef.current) {
       teardownSession(null);
     }
 
-    const res = await api.register(username, email, password);
-    if (opId !== authOpIdRef.current) return;
+    // The server gets authKey and a vault key sealed under a key that never leaves this browser.
+    const keys = await derivePasswordKeys(password, newArgon2Params());
+    const vaultKey = generateVaultKeyBytes();
+    try {
+      const vaultKeyWrap = await wrapVaultKey(vaultKey, keys);
+      const res = await api.register(username, email, { authKey: keys.authKey, kdf: keys.kdf, vaultKeyWrap });
+      if (opId !== authOpIdRef.current) return;
 
-    setUser(res.user);
-    userRef.current = res.user;
-    setAuthState('authenticated');
-    setSessionEpoch((prev) => prev + 1);
-    if (!(await unlockWith(password, res.user.id))) {
-      setVaultLockReason('not_unlocked');
-      return;
+      setUser(res.user);
+      userRef.current = res.user;
+      keyParamsRef.current = res.keyParams;
+      setAuthState('authenticated');
+      setSessionEpoch((prev) => prev + 1);
+      if (!(await unlockWithKek(await importMasterKekBytes(vaultKey), res.user.id))) {
+        setVaultLockReason('not_unlocked');
+        return;
+      }
+      // Issue a recovery code right away: in a zero-knowledge vault it is the only way back after a password reset.
+      if (opId === authOpIdRef.current) await issueKitIfMissing(vaultKey.slice(), res.user.id);
+    } finally {
+      vaultKey.fill(0);
     }
-    // Issue a recovery code right away: in a zero-knowledge vault it is the only way back after a password reset.
-    if (opId === authOpIdRef.current) await issueKitIfMissing(password, res.user.id);
+  };
+
+  /** Email reset: new credentials derived here from the new password; the server never sees it. */
+  const completePasswordReset = async (token: string, newPassword: string): Promise<void> => {
+    if (newPassword.length < 8 || newPassword.length > 128) throw new Error('Password must be between 8 and 128 characters.');
+    const keys = await derivePasswordKeys(newPassword, newArgon2Params());
+    await api.resetPassword(token, { authKey: keys.authKey, kdf: keys.kdf });
   };
 
   const logout = async (): Promise<LogoutResult> => {
@@ -717,6 +896,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         clearLogoutNotice,
         login,
         register,
+        completePasswordReset,
         logout,
         teardownSession,
         sharingPrivateKey,
@@ -738,6 +918,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         recoverVault,
         migrateFromPreviousPassword,
         startFreshVault,
+        restoreRestorePoint,
       }}
     >
       {children}

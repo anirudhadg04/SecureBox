@@ -13,8 +13,9 @@ import {
   Unlock,
   Copy,
   Check,
+  RotateCcw,
 } from 'lucide-react';
-import { api, VaultDocument, SharedDocumentItem, SharedByMeDocumentItem } from '../../services/api';
+import { api, VaultDocument, DeletedDocument, SharedDocumentItem, SharedByMeDocumentItem } from '../../services/api';
 import { formatFileSize } from '../components/common/FileDropzone';
 import { Banner } from '../components/common/Banner';
 import { ShareModal } from './ShareModal';
@@ -63,6 +64,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   };
 
   const [sharingDoc, setSharingDoc] = useState<VaultDocument | null>(null);
+  const [deletedDocs, setDeletedDocs] = useState<DeletedDocument[]>([]);
+  /** Last document moved to Recently deleted, for the inline Undo. */
+  const [justDeleted, setJustDeleted] = useState<{ id: string; name: string } | null>(null);
+  const [restoringId, setRestoringId] = useState<string | null>(null);
 
   // Unwrapped key helper state for shared items
   const [unwrappedKeys, setUnwrappedKeys] = useState<Record<string, string>>({});
@@ -78,6 +83,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       setDocuments([]);
       setSharedWithMe([]);
       setSharedByMe([]);
+      setDeletedDocs([]);
+      setJustDeleted(null);
       setUnwrappedKeys({});
       setLoading(false);
       return;
@@ -85,12 +92,14 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
     setLoading(true);
     setError(null);
     try {
-      const [docsRes, sharedWithRes, sharedByRes] = await Promise.all([
+      const [docsRes, sharedWithRes, sharedByRes, deletedRes] = await Promise.all([
         api.listDocuments(),
         api.listSharedWithMe(),
         api.listSharedByMe().catch(() => ({ shares: [] })),
+        api.listDeletedDocuments().catch(() => ({ documents: [] as DeletedDocument[] })),
       ]);
       setDocuments(docsRes.documents);
+      setDeletedDocs(deletedRes.documents);
       setUsageBytes(docsRes.usageBytes);
       setQuotaBytes(docsRes.quotaBytes);
       setSharedWithMe(sharedWithRes.shares);
@@ -126,6 +135,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       setDocuments([]);
       setSharedWithMe([]);
       setSharedByMe([]);
+      setDeletedDocs([]);
+      setJustDeleted(null);
       setUnwrappedKeys({});
       setSharingDoc(null);
     } else {
@@ -136,6 +147,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       setDocuments([]);
       setSharedWithMe([]);
       setSharedByMe([]);
+      setDeletedDocs([]);
+      setJustDeleted(null);
       setUnwrappedKeys({});
       setSharingDoc(null);
     };
@@ -150,14 +163,32 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   }, [user?.id]);
 
   const handleDelete = async (doc: VaultDocument) => {
-    if (!window.confirm(`Permanently delete "${doc.name}" from your vault?`)) return;
+    const shared = doc.active_shares_count ? ' People you shared it with lose access until you restore it.' : '';
+    if (!window.confirm(`Move "${doc.name}" to Recently deleted? You can restore it for 7 days.${shared}`)) return;
     try {
       await api.deleteDocument(doc.id);
       setDocuments((prev) => prev.filter((d) => d.id !== doc.id));
+      setJustDeleted({ id: doc.id, name: doc.name });
+      void api.listDeletedDocuments().then((r) => setDeletedDocs(r.documents), () => {});
     } catch (err) {
       alert(err instanceof Error ? err.message : 'Delete failed');
     }
   };
+
+  const handleRestore = async (docId: string) => {
+    setRestoringId(docId);
+    try {
+      await api.restoreDocument(docId);
+      setJustDeleted((prev) => (prev?.id === docId ? null : prev));
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Restore failed.');
+    } finally {
+      setRestoringId(null);
+    }
+  };
+
+  const daysLeft = (purgeAt: number) => Math.max(1, Math.ceil((purgeAt - Date.now()) / 86_400_000));
 
   const handleDownload = async (docId: string, filename: string) => {
     try {
@@ -522,6 +553,20 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
             </div>
           </div>
 
+          <div aria-live="polite">
+            {justDeleted && (
+              <div className="vault-undo-bar" role="status">
+                <span>
+                  Moved &quot;{justDeleted.name}&quot; to Recently deleted.
+                </span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleRestore(justDeleted.id)} disabled={restoringId === justDeleted.id}>
+                  <RotateCcw size={14} aria-hidden="true" />
+                  <span>{restoringId === justDeleted.id ? 'Restoring...' : 'Undo'}</span>
+                </button>
+              </div>
+            )}
+          </div>
+
           {/* Documents Table / List */}
           {filteredDocs.length === 0 ? (
             <div className="empty-vault-state" style={{ textAlign: 'center', padding: '40px 16px', color: 'var(--text-muted)' }}>
@@ -601,7 +646,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                             type="button"
                             className="btn btn-secondary btn-sm"
                             onClick={() => handleDelete(doc)}
-                            title="Delete permanently"
+                            title="Move to Recently deleted"
+                            aria-label={`Delete ${doc.name}`}
                             style={{ color: 'var(--state-error-text)' }}
                           >
                             <Trash2 size={14} aria-hidden="true" />
@@ -615,6 +661,30 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
             </div>
           )}
         </div>
+      )}
+
+      {activeTab === 'mine' && deletedDocs.length > 0 && (
+        <details className="vault-deleted">
+          <summary>
+            <Trash2 size={14} aria-hidden="true" />
+            <span>Recently deleted ({deletedDocs.length})</span>
+          </summary>
+          <p className="vault-deleted-hint">Removed for good 7 days after deletion. They don&apos;t count toward your storage.</p>
+          <ul>
+            {deletedDocs.map((d) => (
+              <li key={d.id}>
+                <span className="vault-deleted-name" title={d.name}>{d.name}</span>
+                <span className="vault-deleted-meta">
+                  {formatFileSize(d.ciphertext_size)} · {daysLeft(d.purge_at)} {daysLeft(d.purge_at) === 1 ? 'day' : 'days'} left
+                </span>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleRestore(d.id)} disabled={restoringId === d.id} aria-label={`Restore ${d.name}`}>
+                  <RotateCcw size={14} aria-hidden="true" />
+                  <span>{restoringId === d.id ? 'Restoring...' : 'Restore'}</span>
+                </button>
+              </li>
+            ))}
+          </ul>
+        </details>
       )}
 
       {activeTab === 'shared-with-me' && (

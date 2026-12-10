@@ -1,8 +1,9 @@
 import { Router, Response } from 'express';
 import { getDatabase } from '../db';
-import fs from 'fs';
-import { isValidKekEnvelopePayload, verifyPassword } from '../crypto';
-import { resolveStoragePath } from './documents';
+import { isValidKekEnvelopePayload } from '../crypto';
+import { parseVaultKeyWrap, verifyUserCredential } from '../credentials';
+import { createArchive, listArchives, restoreArchive, RetentionError } from '../retention';
+import { notifySecurityEvent } from '../notify';
 import { AuthenticatedRequest, createRateLimiter, requireAuth, requireCsrf } from '../middleware';
 import { audit } from '../audit';
 
@@ -52,14 +53,11 @@ function upsertKit(userId: string, kit: ValidKit, now: number): void {
  */
 export const PENDING_KIT_TTL_MS = 10 * 60 * 1000;
 
-/** Verifies the caller's account password; used before irreversible key operations. */
-async function checkPassword(userId: string, password: unknown): Promise<boolean> {
-  if (typeof password !== 'string' || !password) return false;
-  const row = getDatabase().prepare(`SELECT password_hash, password_salt FROM users WHERE id = ?`).get(userId) as
-    | { password_hash: string; password_salt: string }
-    | undefined;
-  return !!row && (await verifyPassword(password, row.password_salt, row.password_hash));
-}
+/**
+ * Verifies the caller's account credential (authKey, or the raw password for a legacy account);
+ * required before irreversible key operations.
+ */
+const checkPassword = (userId: string, body: unknown): Promise<boolean> => verifyUserCredential(userId, body);
 
 /**
  * GET /api/recovery/kit
@@ -101,20 +99,30 @@ recoveryRouter.put('/kit', requireAuth, requireCsrf, (req: AuthenticatedRequest,
   }
   const now = Date.now();
   const db = getDatabase();
-  const written = db.transaction(() => {
+  let written: boolean | 'replaced';
+  try {
+   written = db.transaction((): boolean | 'replaced' => {
     if (req.body?.ifAbsent === true) {
       const existing = db.prepare(`SELECT created_at, confirmed_at FROM recovery_kits WHERE user_id = ?`).get(userId) as
         | { created_at: number; confirmed_at: number | null }
         | undefined;
       if (existing && (existing.confirmed_at !== null || now - existing.created_at < PENDING_KIT_TTL_MS)) return false;
     }
+    // A confirmed code is the user's way back in: keep it restorable instead of destroying it.
+    const replacesConfirmed = !!db.prepare(`SELECT 1 FROM recovery_kits WHERE user_id = ? AND confirmed_at IS NOT NULL`).get(userId);
+    if (replacesConfirmed) createArchive(db, userId, 'recovery_kit_replaced', ['kit'], { now });
     upsertKit(userId, kit, now);
-    return true;
-  })();
+    return replacesConfirmed ? 'replaced' : true;
+   })();
+  } catch (err) {
+    if (sendRetentionError(res, err)) return;
+    throw err;
+  }
   if (!written) {
     res.status(409).json({ error: 'A recovery kit already exists.' });
     return;
   }
+  if (written === 'replaced') notifySecurityEvent(userId, 'recovery_kit_replaced');
   audit(req, { userId, action: 'recovery.kit_create', resourceType: 'recovery_kit', resourceId: userId, status: 'success', details: { kind: kit.kind, threshold: kit.threshold, shareCount: kit.shareCount } });
   res.json({ message: 'Recovery kit saved.', kind: kit.kind });
 });
@@ -147,10 +155,30 @@ recoveryRouter.post('/kit/confirm', requireAuth, requireCsrf, (req: Authenticate
  */
 recoveryRouter.delete('/kit', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
   const userId = req.user!.id;
-  const result = getDatabase().prepare(`DELETE FROM recovery_kits WHERE user_id = ?`).run(userId);
+  const db = getDatabase();
+  let outcome: { result: { changes: number }; confirmed: boolean };
+  try {
+    outcome = db.transaction(() => {
+      const confirmed = !!db.prepare(`SELECT 1 FROM recovery_kits WHERE user_id = ? AND confirmed_at IS NOT NULL`).get(userId);
+      if (confirmed) createArchive(db, userId, 'recovery_kit_replaced', ['kit']);
+      return { result: db.prepare(`DELETE FROM recovery_kits WHERE user_id = ?`).run(userId), confirmed };
+    })();
+  } catch (err) {
+    if (sendRetentionError(res, err)) return;
+    throw err;
+  }
+  const { result, confirmed } = outcome;
+  if (confirmed) notifySecurityEvent(userId, 'recovery_kit_replaced');
   audit(req, { userId, action: 'recovery.kit_delete', resourceType: 'recovery_kit', resourceId: userId, status: result.changes ? 'success' : 'failure' });
   res.json({ message: result.changes ? 'Recovery kit deleted.' : 'No recovery kit existed.' });
 });
+
+/** Sends a RetentionError (e.g. the restore-point cap) as its status; returns false for other errors. */
+function sendRetentionError(res: Response, err: unknown): boolean {
+  if (!(err instanceof RetentionError)) return false;
+  res.status(err.status).json({ error: err.message });
+  return true;
+}
 
 class RekeyAbort extends Error {
   constructor(public readonly reason: string, message: string) {
@@ -162,7 +190,8 @@ class RekeyAbort extends Error {
  * POST /api/recovery/rekey
  * After the client recovers its old KEK (via the recovery secret) it re-wraps every stored key
  * under the KEK from the new password and submits them here in one atomic swap:
- *   { password: string,            // current account password, verified here
+ *   { authKey | password,          // current account credential, verified here
+ *     vaultKeyWrap?: { kdf, wrapped }, // moves the vault to a new random vault key (v2)
  *     encryptedPrivateKey: string | null,
  *     history: [{ keyVersion, encryptedPrivateKey }],
  *     documents: [{ id, wrappedKeyOwner }],
@@ -173,10 +202,11 @@ class RekeyAbort extends Error {
  */
 recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
-  const { password, encryptedPrivateKey = null, history = [], documents = [], recoveryKit = null } = req.body ?? {};
+  const { encryptedPrivateKey = null, history = [], documents = [], recoveryKit = null } = req.body ?? {};
+  const vaultKeyWrap = req.body?.vaultKeyWrap === undefined ? undefined : parseVaultKeyWrap(req.body.vaultKeyWrap);
 
   // Overwriting every wrapped key is irreversible: a stolen session alone must not be enough.
-  if (!(await checkPassword(userId, password))) {
+  if (!(await checkPassword(userId, req.body))) {
     audit(req, { userId, action: 'recovery.rekey', resourceType: 'user', resourceId: userId, status: 'denied', details: { reason: 'bad_password' } });
     res.status(403).json({ error: 'Incorrect password.' });
     return;
@@ -191,7 +221,7 @@ recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, async (req
     documents.every((d: any) => d && typeof d.id === 'string' && isValidKekEnvelopePayload(d.wrappedKeyOwner));
   const kit = recoveryKit === null ? null : parseKit(recoveryKit);
 
-  if (!shapeOk || (recoveryKit !== null && !kit)) {
+  if (!shapeOk || (recoveryKit !== null && !kit) || vaultKeyWrap === null) {
     audit(req, { userId, action: 'recovery.rekey', resourceType: 'user', resourceId: userId, status: 'failure', details: { reason: 'invalid_request' } });
     res.status(400).json({ error: 'Invalid re-key request.' });
     return;
@@ -206,7 +236,8 @@ recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, async (req
         throw new RekeyAbort('keypair_mismatch', 'Re-key must include exactly the current sharing private key.');
       }
 
-      const ownedDocs = db.prepare(`SELECT id FROM documents WHERE owner_id = ?`).all(userId) as Array<{ id: string }>;
+      // Live and recently deleted documents; those in an archived vault keep their own keys.
+      const ownedDocs = db.prepare(`SELECT id FROM documents WHERE owner_id = ? AND archive_id IS NULL`).all(userId) as Array<{ id: string }>;
       const submittedDocs = new Set((documents as Array<{ id: string }>).map((d) => d.id));
       if (submittedDocs.size !== documents.length || submittedDocs.size !== ownedDocs.length || !ownedDocs.every((d) => submittedDocs.has(d.id))) {
         throw new RekeyAbort('document_set_mismatch', 'Re-key must cover every document in your vault. Reload and try again.');
@@ -218,6 +249,8 @@ recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, async (req
         throw new RekeyAbort('history_set_mismatch', 'Re-key must cover every retired sharing key. Reload and try again.');
       }
 
+      // Everything below is overwritten: keep the previous keys as a restore point.
+      createArchive(db, userId, 'rekey', ['wrap', 'kit', 'keys', 'docKeys'], { now });
       if (encryptedPrivateKey !== null) {
         db.prepare(`UPDATE user_keypairs SET encrypted_private_key = ? WHERE user_id = ?`).run(encryptedPrivateKey, userId);
       }
@@ -225,9 +258,13 @@ recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, async (req
       for (const h of history as Array<{ keyVersion: number; encryptedPrivateKey: string }>) {
         updHistory.run(h.encryptedPrivateKey, userId, h.keyVersion);
       }
-      const updDoc = db.prepare(`UPDATE documents SET wrapped_key_owner = ?, updated_at = ? WHERE id = ? AND owner_id = ?`);
+      const updDoc = db.prepare(`UPDATE documents SET wrapped_key_owner = ?, updated_at = ? WHERE id = ? AND owner_id = ? AND archive_id IS NULL`);
       for (const d of documents as Array<{ id: string; wrappedKeyOwner: string }>) {
         updDoc.run(d.wrappedKeyOwner, now, d.id, userId);
+      }
+
+      if (vaultKeyWrap) {
+        db.prepare(`UPDATE users SET vault_key_wrap = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(vaultKeyWrap), now, userId);
       }
 
       db.prepare(`DELETE FROM recovery_kits WHERE user_id = ?`).run(userId);
@@ -239,6 +276,7 @@ recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, async (req
       res.status(409).json({ error: err.message });
       return;
     }
+    if (sendRetentionError(res, err)) return;
     audit(req, { userId, action: 'recovery.rekey', resourceType: 'user', resourceId: userId, status: 'failure', details: { reason: 'server_error' } });
     res.status(500).json({ error: 'Re-key failed. No changes were made.' });
     return;
@@ -249,59 +287,126 @@ recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, async (req
 });
 
 /**
- * POST /api/recovery/reset-vault   { password, confirm: "DELETE MY VAULT" }
- * Last resort when the vault can be opened by neither the previous password nor a recovery kit.
- * Those documents are already unreadable by anyone, so this frees the account to start over:
- * it deletes the caller's documents (and the shares on them), the incoming shares wrapped to the
- * lost key, the sharing keypair and its history, and the recovery kit. It cannot touch anyone
- * else's data. Requires the current password and an explicit confirmation phrase.
+ * POST /api/recovery/reset-vault   { authKey | password, confirm: "DELETE MY VAULT", vaultKeyWrap }
+ * Last resort when the vault can be opened by neither the previous password nor a recovery kit:
+ * starts an empty vault. The old one (documents, incoming shares, sharing keys, recovery kit and
+ * sealed vault key) is moved into a restore point for 7 days rather than deleted, so a hijacked
+ * account cannot destroy it. It cannot touch anyone else's data. Requires the current credential
+ * and an explicit confirmation phrase.
  */
 export const RESET_VAULT_CONFIRMATION = 'DELETE MY VAULT';
 
 recoveryRouter.post('/reset-vault', rekeyLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
-  const { password, confirm } = req.body ?? {};
-  if (typeof password !== 'string' || !password || confirm !== RESET_VAULT_CONFIRMATION) {
+  const { confirm } = req.body ?? {};
+  // The new, empty vault's key, sealed under the current password (null for a legacy account).
+  const vaultKeyWrap = req.body?.vaultKeyWrap == null ? null : parseVaultKeyWrap(req.body.vaultKeyWrap);
+  if (confirm !== RESET_VAULT_CONFIRMATION || (req.body?.vaultKeyWrap != null && !vaultKeyWrap)) {
     audit(req, { userId, action: 'recovery.reset_vault', resourceType: 'user', resourceId: userId, status: 'failure', details: { reason: 'invalid_request' } });
     res.status(400).json({ error: 'Password and confirmation are required.' });
     return;
   }
 
   const db = getDatabase();
-  if (!(await checkPassword(userId, password))) {
+  if (!(await checkPassword(userId, req.body))) {
     audit(req, { userId, action: 'recovery.reset_vault', resourceType: 'user', resourceId: userId, status: 'denied', details: { reason: 'bad_password' } });
     res.status(403).json({ error: 'Incorrect password.' });
     return;
   }
 
-  let paths: string[] = [];
   let documents = 0;
   try {
     db.transaction(() => {
-      const docs = db.prepare(`SELECT storage_path FROM documents WHERE owner_id = ?`).all(userId) as Array<{ storage_path: string }>;
-      paths = docs.map((d) => d.storage_path);
-      documents = docs.length;
-      db.prepare(`DELETE FROM documents WHERE owner_id = ?`).run(userId); // cascades to outgoing shares
-      db.prepare(`DELETE FROM document_shares WHERE recipient_id = ?`).run(userId);
+      // Nothing is destroyed: documents, incoming shares and the old keys move into a restore
+      // point, purged after 7 days. Anyone restoring it still needs the old password or code.
+      const archiveId = createArchive(db, userId, 'vault_reset', ['wrap', 'kit', 'keys'], { vault: true });
+      documents = (db.prepare(`SELECT document_count FROM vault_archives WHERE id = ?`).get(archiveId) as { document_count: number }).document_count;
       db.prepare(`DELETE FROM user_keypair_history WHERE user_id = ?`).run(userId);
       db.prepare(`DELETE FROM user_keypairs WHERE user_id = ?`).run(userId);
       db.prepare(`DELETE FROM recovery_kits WHERE user_id = ?`).run(userId);
+      db.prepare(`UPDATE users SET vault_key_wrap = ? WHERE id = ?`).run(vaultKeyWrap ? JSON.stringify(vaultKeyWrap) : null, userId);
     })();
-  } catch {
-    audit(req, { userId, action: 'recovery.reset_vault', resourceType: 'user', resourceId: userId, status: 'failure', details: { reason: 'server_error' } });
+  } catch (err) {
+    audit(req, { userId, action: 'recovery.reset_vault', resourceType: 'user', resourceId: userId, status: 'failure', details: { reason: err instanceof RetentionError ? 'restore_point_cap' : 'server_error' } });
+    if (sendRetentionError(res, err)) return;
     res.status(500).json({ error: 'Vault reset failed. No changes were made.' });
     return;
   }
 
-  // Ciphertext files go after the commit; a leftover file is unreadable and unreferenced.
-  for (const p of paths) {
-    try {
-      fs.unlinkSync(resolveStoragePath(p));
-    } catch {
-      // Already gone or not removable; the database no longer references it.
-    }
-  }
-
+  notifySecurityEvent(userId, 'vault_reset');
   audit(req, { userId, action: 'recovery.reset_vault', resourceType: 'user', resourceId: userId, status: 'success', details: { documents } });
-  res.json({ message: 'Vault reset.', documents });
+  res.json({ message: 'Vault reset. The previous vault can be restored for 7 days.', documents });
+});
+
+/**
+ * PUT /api/recovery/vault-key-wrap   { authKey, vaultKeyWrap }
+ * Re-seals the (unchanged) vault key under the current password, after the browser recovered it
+ * with a recovery code or the previous password. Nothing else changes, and the recovery kit stays
+ * valid because it seals the vault key itself. Only for v2 vaults.
+ */
+recoveryRouter.put('/vault-key-wrap', rekeyLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const vaultKeyWrap = parseVaultKeyWrap(req.body?.vaultKeyWrap);
+  if (!vaultKeyWrap) {
+    res.status(400).json({ error: 'Invalid vault key.' });
+    return;
+  }
+  if (!(await checkPassword(userId, req.body))) {
+    audit(req, { userId, action: 'recovery.vault_rewrap', resourceType: 'user', resourceId: userId, status: 'denied', details: { reason: 'bad_password' } });
+    res.status(403).json({ error: 'Incorrect password.' });
+    return;
+  }
+  const db = getDatabase();
+  let changed: boolean;
+  try {
+    changed = db.transaction(() => {
+      if (!db.prepare(`SELECT 1 FROM users WHERE id = ? AND vault_key_wrap IS NOT NULL`).get(userId)) return false;
+      createArchive(db, userId, 'vault_key_resealed', ['wrap']);
+      db.prepare(`UPDATE users SET vault_key_wrap = ?, updated_at = ? WHERE id = ?`).run(JSON.stringify(vaultKeyWrap), Date.now(), userId);
+      return true;
+    })();
+  } catch (err) {
+    if (sendRetentionError(res, err)) return;
+    throw err;
+  }
+  if (!changed) {
+    res.status(409).json({ error: 'This vault has not been upgraded yet.' });
+    return;
+  }
+  notifySecurityEvent(userId, 'vault_resealed');
+  audit(req, { userId, action: 'recovery.vault_rewrap', resourceType: 'user', resourceId: userId, status: 'success' });
+  res.json({ message: 'Vault key re-sealed under your current password.' });
+});
+
+/**
+ * GET /api/recovery/archives
+ * Restore points from the last 7 days: earlier vaults and key material that an operation replaced.
+ */
+recoveryRouter.get('/archives', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+  res.json({ archives: listArchives(req.user!.id) });
+});
+
+/**
+ * POST /api/recovery/archives/:id/restore   { authKey | password }
+ * Swaps a restore point back in; what it replaces becomes a new restore point. Needs the current
+ * credential: it changes which keys protect the vault.
+ */
+recoveryRouter.post('/archives/:id/restore', rekeyLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const archiveId = String(req.params.id);
+  if (!(await checkPassword(userId, req.body))) {
+    audit(req, { userId, action: 'recovery.archive_restore', resourceType: 'vault_archive', resourceId: archiveId, status: 'denied', details: { reason: 'bad_password' } });
+    res.status(403).json({ error: 'Incorrect password.' });
+    return;
+  }
+  try {
+    const result = restoreArchive(userId, archiveId);
+    audit(req, { userId, action: 'recovery.archive_restore', resourceType: 'vault_archive', resourceId: archiveId, status: 'success', details: { documents: result.restoredDocuments } });
+    notifySecurityEvent(userId, 'vault_restored');
+    res.json({ message: 'Restored.', documents: result.restoredDocuments, replacedBy: result.replacedBy });
+  } catch (err) {
+    const status = err instanceof RetentionError ? err.status : 500;
+    audit(req, { userId, action: 'recovery.archive_restore', resourceType: 'vault_archive', resourceId: archiveId, status: 'failure', details: { reason: status === 404 ? 'not_found' : 'server_error' } });
+    res.status(status).json({ error: err instanceof RetentionError ? err.message : 'Restore failed. No changes were made.' });
+  }
 });

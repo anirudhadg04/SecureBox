@@ -10,6 +10,10 @@ import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import { afterAll } from 'vitest';
+import { kdfConfig, MIN_ARGON2 } from '../../src/core/crypto/passwordKdf';
+
+// Argon2id at the server-enforced minimum keeps the suite fast; production uses kdfConfig defaults.
+Object.assign(kdfConfig, MIN_ARGON2);
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'securebox-test-'));
 process.env.DATABASE_PATH = path.join(dir, 'securebox.db');

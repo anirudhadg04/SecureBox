@@ -31,7 +31,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', ini
   const [error, setError] = useState<string | null>(null);
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
-  const { login, register } = useAuth();
+  const { login, register, completePasswordReset } = useAuth();
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -91,8 +91,8 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', ini
     }
     setLoading(true);
     try {
-      const res = await api.resetPassword(resetToken.trim(), newPassword);
-      setSuccessMsg(res.message);
+      await completePasswordReset(resetToken.trim(), newPassword);
+      setSuccessMsg('Password has been reset. Sign in with your new password.');
       setResetToken('');
       setNewPassword('');
       setConfirmNewPassword('');

@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
+import { loginBody, registrationBody, resetBody, v2Registration } from '../helpers/v2Auth';
 import type { Server } from 'http';
 import type { Request, Response } from 'express';
 import { createApp } from '../../server';
@@ -50,7 +51,7 @@ describe('Stage 2: audit logging & backend hardening', () => {
     const res = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, email: `${username}@test.example`, password: PASSWORD }),
+      body: JSON.stringify(registrationBody(username, `${username}@test.example`, await v2Registration(PASSWORD))),
     });
     expect(res.status).toBe(201);
     const body = await res.json();
@@ -70,17 +71,17 @@ describe('Stage 2: audit logging & backend hardening', () => {
     const owner = await register('s2owner');
     const recipient = await register('s2recip');
 
-    // Failed login (bad password) then successful login
+    // Failed login (wrong password, sent the v2 way) then successful login
     const bad = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: owner.username, password: 'wrong-password-xyz' }),
+      body: JSON.stringify(await loginBody(baseUrl, owner.username, 'wrong-password-xyz')),
     });
     expect(bad.status).toBe(401);
     const good = await fetch(`${baseUrl}/api/auth/login`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ identifier: owner.username, password: PASSWORD }),
+      body: JSON.stringify(await loginBody(baseUrl, owner.username, PASSWORD)),
     });
     expect(good.status).toBe(200);
 
@@ -184,13 +185,13 @@ describe('Stage 2: audit logging & backend hardening', () => {
       const rp = await fetch(`${baseUrl}/api/auth/reset-password`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: devResetToken, newPassword: 'BrandNewPass!99' }),
+        body: JSON.stringify(await resetBody(devResetToken, 'BrandNewPass!99')),
       });
       expect(rp.status).toBe(200);
       const reuse = await fetch(`${baseUrl}/api/auth/reset-password`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ token: devResetToken, newPassword: 'AnotherPass!99' }),
+        body: JSON.stringify(await resetBody(devResetToken, 'AnotherPass!99')),
       });
       expect(reuse.status).toBe(400);
 

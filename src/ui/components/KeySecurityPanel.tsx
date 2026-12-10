@@ -3,6 +3,7 @@ import { KeyRound, RefreshCcw, Copy, Download, Check, ChevronDown, ShieldCheck, 
 import { useAuth, RecoveryKitOutput } from '../context/AuthContext';
 import { api, RecoveryKitRecord } from '../../services/api';
 import { Banner } from './common/Banner';
+import { RestorePointList, useRestorePoints } from './RestorePoints';
 
 /**
  * Shows a freshly generated recovery code or share set exactly once, with copy and download.
@@ -90,13 +91,16 @@ const ManageKeys: React.FC = () => {
   const [threshold, setThreshold] = useState(2);
   const [shareCount, setShareCount] = useState(3);
   const [creating, setCreating] = useState(false);
-  const ids = { pw: useId(), m: useId(), n: useId(), split: useId(), remember: useId() };
+  const ids = { pw: useId(), m: useId(), n: useId(), split: useId(), remember: useId(), restore: useId() };
+  const [restorePoints, refreshRestorePoints] = useRestorePoints();
 
   const refreshKit = () => {
     api.getRecoveryKit().then(setKitRecord).catch(() => setKitRecord(null));
   };
   // Re-read after the app-wide dialog confirms (or replaces) a code.
   useEffect(refreshKit, [sessionEpoch, pendingRecoveryKit]);
+  // A new code replaces the old one, which then shows up as a restore point.
+  useEffect(refreshRestorePoints, [pendingRecoveryKit]);
 
   const rotate = async () => {
     if (!window.confirm('Rotate your sharing keypair? Documents shared with you will be re-wrapped to the new key.')) return;
@@ -283,6 +287,31 @@ const ManageKeys: React.FC = () => {
                 onChange={(e) => void setRememberUnlock(e.target.checked)}
               />
             </label>
+          </section>
+        )}
+
+        {/* Restore points: only shown when something was replaced in the last 7 days */}
+        {!formOpen && restorePoints && restorePoints.length > 0 && (
+          <section className="ks-tile ks-tile-wide" aria-labelledby={ids.restore}>
+            <div className="ks-tile-text">
+              <h4 id={ids.restore} className="ks-tile-title">
+                Undo recent changes
+              </h4>
+              <p className="ks-muted">Earlier vaults and replaced keys are kept for 7 days, then deleted.</p>
+            </div>
+            <RestorePointList
+              points={restorePoints}
+              onRestored={({ documents, unlocked }) => {
+                refreshRestorePoints();
+                refreshKit();
+                setStatus({
+                  variant: 'success',
+                  text: unlocked
+                    ? `Restored${documents ? `: ${documents} file${documents === 1 ? '' : 's'} back in your vault` : ''}.`
+                    : 'Restored. Open it with the password or recovery code it was protected by.',
+                });
+              }}
+            />
           </section>
         )}
       </div>

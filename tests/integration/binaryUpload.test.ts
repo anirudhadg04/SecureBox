@@ -1,4 +1,5 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
+import { registrationBody, v2Registration, vaultKek } from '../helpers/v2Auth';
 import type { Server } from 'http';
 import fs from 'fs';
 import path from 'path';
@@ -7,7 +8,7 @@ import { createApp } from '../../server';
 import { getDatabase } from '../../server/db';
 import { resetRateLimitStore } from '../../server/middleware';
 import { encryptFileChunked, decryptFileChunked } from '../../src/core/envelope/chunkedEnvelope';
-import { deriveMasterKek, wrapOwnerKeyWithKek, unwrapOwnerKeyWithKek } from '../../src/core/crypto/sharingKeyUtils';
+import { wrapOwnerKeyWithKek, unwrapOwnerKeyWithKek } from '../../src/core/crypto/sharingKeyUtils';
 import { exportKeyToHex, parseKeyFromInput } from '../../src/core/crypto/keyUtils';
 
 const MiB = 1024 * 1024;
@@ -24,17 +25,18 @@ describe('Stage 4: streaming binary uploads beyond the 50 MB JSON limit', () => 
 
     const username = `bin_${Date.now().toString(36)}${Math.random().toString(36).slice(2, 6)}`;
     const password = 'BinaryUpload!88';
+    const v2 = await v2Registration(password);
     const reg = await fetch(`${baseUrl}/api/auth/register`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ username, email: `${username}@test.example`, password }),
+      body: JSON.stringify(registrationBody(username, `${username}@test.example`, v2)),
     });
     const body = await reg.json();
     session = {
       userId: body.user.id,
       cookie: reg.headers.getSetCookie().map((c) => c.split(';')[0]).join('; '),
       csrf: body.csrfToken,
-      kek: await deriveMasterKek(password, body.user.id),
+      kek: await vaultKek(v2),
     };
   }, 30_000);
 

@@ -34,11 +34,12 @@ SecureBox is a full-stack web application designed to give users cryptographic c
 ### Key Modules
 - **`src/core/crypto/`**: AES-256-GCM encryption/decryption (`aesGcm.ts`), 256-bit key utilities (`keyUtils.ts`), ECDH P-256 + HKDF-SHA256 key wrapping (`sharingKeyUtils.ts`), and high-level `.sbox` routing (`service.ts`).
 - **`src/core/envelope/`**: Binary `.sbox` v1 (single-file), v2 (archive) and v3 (chunked large file, `chunkedEnvelope.ts`) packing, unpacking, and strict bounds validation.
+- **`src/core/crypto/passwordKdf.ts`**: Argon2id + HKDF password derivation (`authKey` for the server, a wrapping key that never leaves the browser) and sealing of the random vault key.
 - **`src/core/recovery/`**: Shamir's Secret Sharing over GF(256) (`shamir.ts`) and the offline recovery kit: codes, shares, and KEK escrow (`recoveryKit.ts`).
 - **`src/core/archive/`**: Multi-file packaging, path traversal sanitization, NTFS case-folding deduplication, per-file SHA-256 verification, and ZIP restoration.
 - **`src/core/hashing/`**: Canonical SHA-256 digest generation and comparison.
 - **`src/ui/`**: Glassmorphic React UI with `AuthContext` (`sessionEpoch`-based fail-closed teardown, `AbortController` cancellation, `401` auto-logout, sharing-key rotation, and vault recovery), plus `KeySecurityPanel` for managing keys and recovery kits.
-- **`server/`**: Express 5 backend (`index.ts`), `better-sqlite3` WAL database (`db.ts`), PBKDF2-SHA512 auth (`crypto.ts`), CSRF/rate-limit middleware (`middleware.ts`), audit logging (`audit.ts`), and modular routes (`auth.ts`, `documents.ts`, `sharing.ts`, `recovery.ts`).
+- **`server/`**: Express 5 backend (`index.ts`), `better-sqlite3` WAL database (`db.ts`), v2 credential checks (`credentials.ts`: browser-derived Argon2id `authKey`, stored as a PBKDF2-SHA512 hash in `crypto.ts`), CSRF/rate-limit middleware (`middleware.ts`), audit logging (`audit.ts`), and modular routes (`auth.ts`, `documents.ts`, `sharing.ts`, `recovery.ts`).
 
 ---
 

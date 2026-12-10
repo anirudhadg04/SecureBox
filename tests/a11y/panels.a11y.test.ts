@@ -44,7 +44,14 @@ const json = (body: unknown, status = 200) =>
 function stubFetch(path: string, method = 'GET'): Response {
   // No keypair yet: unlocking generates one and uploads it, so any password opens this test vault.
   if (path === '/api/sharing/keypair' && method === 'POST') return json({ ok: true });
+  // A not-yet-upgraded account with no keys: the simplest vault any password can open in this stub.
+  if (path === '/api/auth/key-params') return json({ authKdf: { algorithm: 'legacy' }, vaultKeyWrap: null });
   if (path === '/api/auth/me') return json({ user, csrfToken: 'csrf' });
+  // One file in Recently deleted and one restore point, so those sections are audited too.
+  if (path === '/api/documents/deleted')
+    return json({ documents: [{ ...doc, id: 'deleted-1', name: 'old-draft', deleted_at: Date.now(), purge_at: Date.now() + 5 * 86_400_000 }] });
+  if (path === '/api/recovery/archives')
+    return json({ archives: [{ id: 'rp-1', reason: 'vault_reset', documentCount: 3, createdAt: Date.now(), purgeAt: Date.now() + 6 * 86_400_000 }] });
   if (path === '/api/documents') return json({ documents: [doc], usageBytes: 2048, quotaBytes: 104857600 });
   if (path === '/api/sharing/shared-with-me')
     return json({
@@ -153,8 +160,9 @@ describe('Stage 4: accessibility of core panels (axe-core, WCAG 2.1 A/AA)', () =
   ])('%s has no axe violations', async (name, make) => {
     const readiness: Record<string, (el: HTMLElement) => boolean> = {
       'VaultPanel (locked)': (el) => Boolean(el.querySelector('input[type="password"]')),
-      'VaultPanel (unlocked)': (el) => Boolean(el.textContent?.includes('quarterly-report') && el.querySelector('details.key-security-panel')),
-      KeySecurityPanel: (el) => Boolean(el.querySelector('details.key-security-panel')),
+      'VaultPanel (unlocked)': (el) =>
+        Boolean(el.textContent?.includes('quarterly-report') && el.textContent?.includes('old-draft') && el.querySelector('details.key-security-panel')),
+      KeySecurityPanel: (el) => Boolean(el.querySelector('details.key-security-panel') && el.textContent?.includes('Undo recent changes')),
     };
     const el = await render(make(), readiness[name]);
     expect(el.children.length).toBeGreaterThan(0);
@@ -168,6 +176,7 @@ describe('Stage 4: accessibility of core panels (axe-core, WCAG 2.1 A/AA)', () =
       // Make sure the populated state (document row, shares, key panel) is what was audited.
       expect(el.textContent).toContain('quarterly-report');
       expect(el.querySelector('details.key-security-panel')).toBeTruthy();
+      expect(el.querySelector('details.vault-deleted')).toBeTruthy();
     }
     expect(await axeViolations(el)).toEqual([]);
   });

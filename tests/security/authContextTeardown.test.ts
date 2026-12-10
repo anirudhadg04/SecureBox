@@ -11,6 +11,7 @@
  * so cancellation is exercised through api.ts's own AbortController.
  */
 import { describe, expect, it, beforeAll, afterAll, beforeEach, afterEach } from 'vitest';
+import { registrationBody, v2Registration } from '../helpers/v2Auth';
 import React, { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import type { Server } from 'http';
@@ -86,7 +87,7 @@ async function registerUser(prefix: string): Promise<{ username: string; userId:
   const res = await realFetch(`${baseUrl}/api/auth/register`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ username, email: `${username}@test.example`, password: PASSWORD }),
+    body: JSON.stringify(registrationBody(username, `${username}@test.example`, await v2Registration(PASSWORD))),
   });
   expect(res.status).toBe(201);
   return { username, userId: (await res.json()).user.id };
