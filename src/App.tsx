@@ -6,13 +6,15 @@ import {
   LogOut,
   UserPlus,
   Search,
-  ChevronDown,
-  LayoutGrid,
   Share2,
+  ShieldCheck,
+  Check,
+  KeyRound,
   Users,
   X,
   Layers,
 } from 'lucide-react';
+import type { LucideIcon } from 'lucide-react';
 import { EncryptPanel } from './ui/components/EncryptPanel';
 import { DecryptPanel } from './ui/components/DecryptPanel';
 import { VaultPanel } from './ui/components/VaultPanel';
@@ -49,9 +51,6 @@ const AppContent: React.FC = () => {
     // Remove the token from the address bar and history so it can't be reused from there.
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
   }, []);
-  const [workspaceOpen, setWorkspaceOpen] = useState<boolean>(true);
-  const [documentsOpen, setDocumentsOpen] = useState<boolean>(true);
-  const [collabOpen, setCollabOpen] = useState<boolean>(true);
 
   // Contextual search state
   const [searchQuery, setSearchQuery] = useState<string>('');
@@ -220,19 +219,19 @@ const AppContent: React.FC = () => {
   const searchPlaceholder = React.useMemo(() => {
     switch (activeSection) {
       case 'encrypt':
-        return 'Filter selected files... (Ctrl+K)';
+        return 'Filter selected files...';
       case 'decrypt':
-        return 'Filter selected files... (Ctrl+K)';
+        return 'Filter selected files...';
       case 'vault':
-        return 'Search documents by name or format... (Ctrl+K)';
+        return 'Search documents by name or format...';
       case 'shared-with-me':
-        return 'Search shared files by name or sender... (Ctrl+K)';
+        return 'Search shared files by name or sender...';
       case 'shared-by-me':
-        return 'Search shared files by name or recipient... (Ctrl+K)';
+        return 'Search shared files by name or recipient...';
       case 'libraries-coming-soon':
-        return 'Search unavailable (Ctrl+K)';
+        return 'Search unavailable';
       default:
-        return 'Search... (Ctrl+K)';
+        return 'Search...';
     }
   }, [activeSection]);
 
@@ -257,377 +256,173 @@ const AppContent: React.FC = () => {
     return colors[Math.abs(hash) % colors.length];
   };
 
-  // Render neutral loading/teardown screens to enforce rendering boundaries
-  if (isLoading) {
-    return (
-      <div className="app-viewport">
-        <div className="lava-lamp-bg" aria-hidden="true">
-          <div className="blob blob-1" />
-          <div className="blob blob-2" />
-        </div>
-        <div
-          className="glass-window"
-          style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '380px' }}
-        >
-          <div style={{ textAlign: 'center', padding: '40px' }}>
-            <div style={{ fontSize: '1.1rem', fontWeight: 600, color: 'var(--sb-text)', marginBottom: '6px' }}>
-              Initializing SecureBox...
-            </div>
-            <p style={{ fontSize: '0.85rem', color: 'var(--sb-text-muted)' }}>
-              Validating secure cryptographic sandbox
-            </p>
-          </div>
+  const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
+
+  const greeting = React.useMemo(() => {
+    const h = new Date().getHours();
+    if (h < 5) return 'Good night';
+    if (h < 12) return 'Good morning';
+    if (h < 18) return 'Good afternoon';
+    return 'Good evening';
+  }, []);
+
+  const renderBackdrop = (count: 2 | 4) => (
+    <div className="lava-lamp-bg" aria-hidden="true">
+      <div className="blob blob-1" />
+      <div className="blob blob-2" />
+      {count === 4 && <div className="blob blob-3" />}
+      {count === 4 && <div className="blob blob-4" />}
+    </div>
+  );
+
+  const renderSplash = (title: string, subtitle: string) => (
+    <div className="app-viewport">
+      {renderBackdrop(2)}
+      <div className="glass-window" style={{ alignItems: 'center', justifyContent: 'center' }}>
+        <div className="panel-card splash-card" role="status" aria-live="polite">
+          <div className="splash-spinner" aria-hidden="true" />
+          <div style={{ fontSize: '1.1rem', fontWeight: 600, color: 'var(--sb-text)', marginBottom: '6px' }}>{title}</div>
+          <p style={{ fontSize: '0.875rem', color: 'var(--sb-text-muted)' }}>{subtitle}</p>
         </div>
       </div>
-    );
+    </div>
+  );
+
+  // Render neutral loading/teardown screens to enforce rendering boundaries
+  if (isLoading) {
+    return renderSplash('Initializing SecureBox...', 'Validating secure cryptographic sandbox');
   }
 
   if (isLoggingOut) {
-    return (
-      <div className="app-viewport">
-        <div className="lava-lamp-bg" aria-hidden="true">
-          <div className="blob blob-1" />
-          <div className="blob blob-2" />
-        </div>
-        <div
-          className="glass-window"
-          style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '380px' }}
-        >
-          <div style={{ textAlign: 'center', padding: '40px' }}>
-            <div style={{ fontSize: '1.1rem', fontWeight: 600, color: 'var(--sb-text)', marginBottom: '6px' }}>
-              Signing out securely...
-            </div>
-            <p style={{ fontSize: '0.85rem', color: 'var(--sb-text-muted)' }}>
-              Purging transient cryptographic keys and memory
-            </p>
-          </div>
-        </div>
-      </div>
-    );
+    return renderSplash('Signing out securely...', 'Purging transient cryptographic keys and memory');
   }
+
+  const navItem = (
+    section: NavigationSection,
+    Icon: LucideIcon,
+    label: string,
+    trailing?: React.ReactNode
+  ) => (
+    <button
+      type="button"
+      className={`sidebar-nav-item ${activeSection === section ? 'active' : ''}`}
+      onClick={() => handleNavClick(section)}
+      aria-current={activeSection === section ? 'page' : undefined}
+    >
+      <span className="nav-label">
+        <Icon size={19} aria-hidden={true} />
+        <span>{label}</span>
+      </span>
+      {trailing}
+    </button>
+  );
+
+  const quickActions: Array<{
+    section: NavigationSection;
+    Icon: LucideIcon;
+    label: string;
+  }> = [
+    { section: 'encrypt', Icon: Lock, label: 'Encrypt Files' },
+    { section: 'decrypt', Icon: Unlock, label: 'Decrypt File' },
+    { section: 'vault', Icon: HardDrive, label: 'Open Vault' },
+    { section: 'shared-with-me', Icon: Share2, label: 'Shared Files' },
+  ];
+
+  const showHero = activeSection === 'encrypt' || activeSection === 'decrypt';
 
   return (
     <div className="app-viewport">
-      {/* Lava-Lamp Ambient Background Blobs */}
-      <div className="lava-lamp-bg" aria-hidden="true">
-        <div className="blob blob-1" />
-        <div className="blob blob-2" />
-        <div className="blob blob-3" />
-        <div className="blob blob-4" />
-      </div>
+      {renderBackdrop(4)}
 
-      {/* Main Glass Window Shell */}
       <div className="glass-window">
-        {/* Leftmost slim icon rail */}
-        <aside className="icon-rail" aria-label="Quick Switcher">
-          <div
-            className="rail-avatar"
-            title={user ? `${user.username} (${user.email})` : 'Guest User'}
-          >
-            {user ? (
-              user.username.slice(0, 2).toUpperCase()
-            ) : (
-              <span style={{ fontSize: '0.85rem' }}>SB</span>
-            )}
-          </div>
-
-          <div className="sidebar-section-title" style={{ fontSize: '0.625rem', marginTop: '8px' }}>
-            MAIN
-          </div>
-
-          <button
-            type="button"
-            className={`rail-btn ${activeSection === 'encrypt' ? 'active' : ''}`}
-            onClick={() => handleNavClick('encrypt')}
-            title="Encrypt Documents"
-          >
-            <LayoutGrid size={20} />
-          </button>
-
-          <button
-            type="button"
-            className={`rail-btn ${activeSection === 'decrypt' ? 'active' : ''}`}
-            onClick={() => handleNavClick('decrypt')}
-            title="Decrypt Documents"
-          >
-            <Unlock size={20} />
-          </button>
-
-          <button
-            type="button"
-            className={`rail-btn ${activeSection === 'vault' ? 'active' : ''}`}
-            onClick={() => handleNavClick('vault')}
-            title="Private Document Vault"
-          >
-            <HardDrive size={20} />
-          </button>
-
-          {/* Real Collaborators Section in Rail: only shown when actual sharing relationships exist */}
-          {user && realCollaborators.length > 0 && (
-            <>
-              <div className="rail-divider" />
-              <div className="sidebar-section-title" style={{ fontSize: '0.625rem' }}>
-                COLLAB
-              </div>
-
-              {realCollaborators.slice(0, 5).map((collab) => {
-                const isSelected = selectedCollaborator?.toLowerCase() === collab.username.toLowerCase();
-                return (
-                  <div
-                    key={collab.username}
-                    className="rail-collaborator-dot"
-                    style={{
-                      background: getAvatarBg(collab.username),
-                      outline: isSelected ? '2px solid var(--sb-primary)' : 'none',
-                      outlineOffset: '2px',
-                    }}
-                    onClick={() => handleCollaboratorClick(collab.username)}
-                    title={`Collaborator: @${collab.username} (${collab.count} document${collab.count > 1 ? 's' : ''}) • Click to filter`}
-                    role="button"
-                    tabIndex={0}
-                    onKeyDown={(e) => {
-                      if (e.key === 'Enter' || e.key === ' ') {
-                        e.preventDefault();
-                        handleCollaboratorClick(collab.username);
-                      }
-                    }}
-                  >
-                    {collab.username.slice(0, 2).toUpperCase()}
-                  </div>
-                );
-              })}
-            </>
-          )}
-        </aside>
-
-        {/* Sidebar Navigation - Single Source of Navigation Truth */}
+        {/* Floating sidebar */}
         <aside className="glass-sidebar" aria-label="Main Navigation">
           <div className="sidebar-logo">
-            <div className="logo-graphic">
-              <svg width="34" height="34" viewBox="0 0 40 40" fill="none" xmlns="http://www.w3.org/2000/svg">
-                <rect x="6" y="14" width="7" height="18" rx="3.5" fill="#38bdf8" />
-                <rect x="17" y="6" width="7" height="26" rx="3.5" fill="#1d72fe" />
-                <rect x="28" y="10" width="7" height="14" rx="3.5" fill="#60a5fa" />
-              </svg>
+            <div className="logo-graphic" aria-hidden="true">
+              <ShieldCheck size={26} strokeWidth={2} />
             </div>
             <div>
-              <div style={{ fontSize: '1.15rem', fontWeight: 800, color: 'var(--sb-text)', letterSpacing: '-0.02em', lineHeight: 1.1 }}>
-                SecureBox
-              </div>
-              <div style={{ fontSize: '0.6875rem', fontWeight: 600, color: 'var(--sb-primary)' }}>
-                Client-Side Encryption
-              </div>
+              <div className="sidebar-brand-name">SecureBox</div>
+              <div className="sidebar-brand-tag">Client-side encryption</div>
             </div>
           </div>
 
-          <div style={{ display: 'flex', flexDirection: 'column', gap: '16px' }}>
-            {/* 1. Workspace Section */}
+          <nav aria-label="Sections" style={{ display: 'flex', flexDirection: 'column', gap: '18px' }}>
             <div>
-              <button
-                type="button"
-                className="sidebar-nav-item"
-                onClick={() => setWorkspaceOpen(!workspaceOpen)}
-                style={{ padding: '6px 10px', marginBottom: '2px' }}
-              >
-                <span className="sidebar-section-title" style={{ margin: 0 }}>WORKSPACE</span>
-                <ChevronDown
-                  size={14}
-                  style={{
-                    transform: workspaceOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-                    transition: 'transform 0.2s ease',
-                    color: 'var(--sb-text-muted)',
-                  }}
-                />
-              </button>
-
-              {workspaceOpen && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item ${activeSection === 'encrypt' ? 'active' : ''}`}
-                    onClick={() => handleNavClick('encrypt')}
-                  >
-                    <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      <Lock size={16} />
-                      <span>Encrypt</span>
-                    </span>
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item ${activeSection === 'decrypt' ? 'active' : ''}`}
-                    onClick={() => handleNavClick('decrypt')}
-                  >
-                    <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      <Unlock size={16} />
-                      <span>Decrypt</span>
-                    </span>
-                  </button>
-                </div>
-              )}
+              <div className="sidebar-section-title">Workspace</div>
+              <div className="sidebar-nav-list">
+                {navItem('encrypt', Lock, 'Encrypt')}
+                {navItem('decrypt', Unlock, 'Decrypt')}
+              </div>
             </div>
 
-            {/* 2. Documents Section */}
             <div>
-              <button
-                type="button"
-                className="sidebar-nav-item"
-                onClick={() => setDocumentsOpen(!documentsOpen)}
-                style={{ padding: '6px 10px', marginBottom: '2px' }}
-              >
-                <span className="sidebar-section-title" style={{ margin: 0 }}>DOCUMENTS</span>
-                <ChevronDown
-                  size={14}
-                  style={{
-                    transform: documentsOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-                    transition: 'transform 0.2s ease',
-                    color: 'var(--sb-text-muted)',
-                  }}
-                />
-              </button>
-
-              {documentsOpen && (
-                <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item ${activeSection === 'vault' ? 'active' : ''}`}
-                    onClick={() => handleNavClick('vault')}
-                  >
-                    <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      <HardDrive size={16} />
-                      <span>Document Vault</span>
-                    </span>
-                    {!user && (
-                      <span style={{ fontSize: '0.6875rem', color: 'var(--sb-text-muted)' }}>Locked</span>
-                    )}
-                  </button>
-
-                  <button
-                    type="button"
-                    className={`sidebar-nav-item ${activeSection === 'libraries-coming-soon' ? 'active' : ''}`}
-                    onClick={() => handleNavClick('libraries-coming-soon')}
-                  >
-                    <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                      <Layers size={16} />
-                      <span>Libraries</span>
-                    </span>
-                    <span
-                      style={{
-                        fontSize: '0.625rem',
-                        background: 'rgba(148, 163, 184, 0.2)',
-                        padding: '1px 6px',
-                        borderRadius: '4px',
-                        color: 'var(--sb-text-muted)',
-                      }}
-                    >
-                      Soon
-                    </span>
-                  </button>
-                </div>
-              )}
+              <div className="sidebar-section-title">Documents</div>
+              <div className="sidebar-nav-list">
+                {navItem('vault', HardDrive, 'Document Vault', !user ? <span className="nav-chip">Locked</span> : undefined)}
+                {navItem('libraries-coming-soon', Layers, 'Libraries', <span className="nav-chip">Soon</span>)}
+              </div>
             </div>
 
-            {/* 3. Collaboration Section (Active when authenticated) */}
             {user && (
               <div>
-                <button
-                  type="button"
-                  className="sidebar-nav-item"
-                  onClick={() => setCollabOpen(!collabOpen)}
-                  style={{ padding: '6px 10px', marginBottom: '2px' }}
-                >
-                  <span className="sidebar-section-title" style={{ margin: 0 }}>COLLABORATION</span>
-                  <ChevronDown
-                    size={14}
-                    style={{
-                      transform: collabOpen ? 'rotate(180deg)' : 'rotate(0deg)',
-                      transition: 'transform 0.2s ease',
-                      color: 'var(--sb-text-muted)',
-                    }}
-                  />
-                </button>
-
-                {collabOpen && (
-                  <div style={{ display: 'flex', flexDirection: 'column', gap: '3px' }}>
-                    <button
-                      type="button"
-                      className={`sidebar-nav-item ${activeSection === 'shared-with-me' ? 'active' : ''}`}
-                      onClick={() => handleNavClick('shared-with-me')}
-                    >
-                      <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <Share2 size={16} />
-                        <span>Shared with me</span>
-                      </span>
-                      {sharedWithMeList.length > 0 && (
-                        <span className="sidebar-badge">{sharedWithMeList.length}</span>
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      className={`sidebar-nav-item ${activeSection === 'shared-by-me' ? 'active' : ''}`}
-                      onClick={() => handleNavClick('shared-by-me')}
-                    >
-                      <span style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                        <Users size={16} />
-                        <span>Shared by me</span>
-                      </span>
-                      {sharedByMeList.length > 0 && (
-                        <span
-                          style={{
-                            fontSize: '0.6875rem',
-                            fontWeight: 700,
-                            background: 'rgba(2, 132, 199, 0.15)',
-                            color: 'var(--sb-primary)',
-                            padding: '1px 6px',
-                            borderRadius: '9999px',
-                          }}
-                        >
-                          {sharedByMeList.length}
-                        </span>
-                      )}
-                    </button>
-                  </div>
-                )}
+                <div className="sidebar-section-title">Collaboration</div>
+                <div className="sidebar-nav-list">
+                  {navItem(
+                    'shared-with-me',
+                    Share2,
+                    'Shared with me',
+                    sharedWithMeList.length > 0 ? <span className="sidebar-badge">{sharedWithMeList.length}</span> : undefined
+                  )}
+                  {navItem(
+                    'shared-by-me',
+                    Users,
+                    'Shared by me',
+                    sharedByMeList.length > 0 ? <span className="nav-chip is-accent">{sharedByMeList.length}</span> : undefined
+                  )}
+                </div>
               </div>
             )}
-          </div>
 
-          {/* User Session Footer Card */}
-          <div style={{ marginTop: 'auto', paddingTop: '16px' }}>
-            <div className="sidebar-section-title">USER SESSION</div>
+            {/* Collaborators: only shown when real sharing relationships exist */}
+            {user && realCollaborators.length > 0 && (
+              <div>
+                <div className="sidebar-section-title">Collaborators</div>
+                <div className="collab-row">
+                  {realCollaborators.slice(0, 8).map((collab) => {
+                    const isSelected = selectedCollaborator?.toLowerCase() === collab.username.toLowerCase();
+                    return (
+                      <button
+                        type="button"
+                        key={collab.username}
+                        className={`rail-collaborator-dot ${isSelected ? 'is-selected' : ''}`}
+                        style={{ background: getAvatarBg(collab.username) }}
+                        onClick={() => handleCollaboratorClick(collab.username)}
+                        title={`@${collab.username} (${collab.count} document${collab.count > 1 ? 's' : ''}) • Click to filter`}
+                        aria-label={`Filter by collaborator ${collab.username}`}
+                        aria-pressed={isSelected}
+                      >
+                        {collab.username.slice(0, 2).toUpperCase()}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
+          </nav>
+
+          <div className="sidebar-footer">
             {user ? (
-              <div
-                style={{
-                  background: 'rgba(255, 255, 255, 0.75)',
-                  padding: '12px',
-                  borderRadius: 'var(--sb-radius-sm)',
-                  border: '1px solid var(--sb-border-subtle)',
-                }}
-              >
-                <div style={{ display: 'flex', alignItems: 'center', gap: '8px', marginBottom: '8px' }}>
-                  <div
-                    style={{
-                      width: '28px',
-                      height: '28px',
-                      borderRadius: '50%',
-                      background: 'var(--sb-primary)',
-                      color: '#fff',
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'center',
-                      fontSize: '0.75rem',
-                      fontWeight: 700,
-                      flexShrink: 0,
-                    }}
-                  >
+              <div className="session-card">
+                <div style={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
+                  <div className="session-avatar" aria-hidden="true">
                     {user.username.slice(0, 2).toUpperCase()}
                   </div>
-                  <div style={{ overflow: 'hidden' }}>
+                  <div style={{ overflow: 'hidden', flex: 1, minWidth: 0 }}>
                     <div
                       style={{
-                        fontSize: '0.8125rem',
-                        fontWeight: 700,
+                        fontSize: '0.875rem',
+                        fontWeight: 600,
                         color: 'var(--sb-text)',
                         textOverflow: 'ellipsis',
                         overflow: 'hidden',
@@ -638,7 +433,7 @@ const AppContent: React.FC = () => {
                     </div>
                     <div
                       style={{
-                        fontSize: '0.6875rem',
+                        fontSize: '0.75rem',
                         color: 'var(--sb-text-muted)',
                         textOverflow: 'ellipsis',
                         overflow: 'hidden',
@@ -648,45 +443,45 @@ const AppContent: React.FC = () => {
                       {user.email}
                     </div>
                   </div>
+                  <button
+                    type="button"
+                    className="ks-icon-btn"
+                    onClick={handleLogout}
+                    title="Log Out"
+                    aria-label="Log Out"
+                  >
+                    <LogOut size={15} aria-hidden="true" />
+                  </button>
                 </div>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  style={{ width: '100%' }}
-                  onClick={handleLogout}
-                >
-                  <LogOut size={14} aria-hidden="true" />
-                  <span>Log Out</span>
-                </button>
               </div>
             ) : (
               <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <button
-                  type="button"
-                  className="btn btn-primary btn-sm"
-                  onClick={() => handleOpenAuth('register')}
-                >
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => handleOpenAuth('register')}>
                   <UserPlus size={14} aria-hidden="true" />
                   <span>Register</span>
                 </button>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => handleOpenAuth('login')}
-                >
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleOpenAuth('login')}>
                   <span>Sign In</span>
                 </button>
               </div>
             )}
+
+            <div className="privacy-status">
+              <span className="status-dot" aria-hidden="true" />
+              <span>
+                On-device crypto
+                <br />
+                Zero-knowledge server
+              </span>
+            </div>
           </div>
         </aside>
 
-        {/* Main Content Area */}
+        {/* Main column: floating widgets */}
         <main className="glass-main" role="main">
-          {/* Top Bar with Contextual Search and Quick Actions */}
           <div className="main-topbar">
-            <div className="search-pill-box" style={{ flex: '1', maxWidth: '440px' }}>
-              <Search size={16} aria-hidden="true" />
+            <div className="search-pill-box" style={{ flex: '1', maxWidth: '680px' }}>
+              <Search size={18} aria-hidden="true" />
               <input
                 ref={searchInputRef}
                 type="text"
@@ -695,8 +490,9 @@ const AppContent: React.FC = () => {
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
                 aria-label="Contextual search"
+                aria-keyshortcuts={isMac ? 'Meta+K' : 'Control+K'}
               />
-              {searchQuery && (
+              {searchQuery ? (
                 <button
                   type="button"
                   onClick={() => setSearchQuery('')}
@@ -712,46 +508,116 @@ const AppContent: React.FC = () => {
                   title="Clear search"
                   aria-label="Clear search"
                 >
-                  <X size={15} />
-                </button>
-              )}
-            </div>
-
-            <div style={{ display: 'flex', alignItems: 'center', gap: '12px' }}>
-              {user ? (
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={handleLogout}
-                  title="Log Out"
-                >
-                  <LogOut size={14} aria-hidden="true" />
-                  <span>Log Out</span>
+                  <X size={16} />
                 </button>
               ) : (
-                <div style={{ display: 'flex', gap: '8px' }}>
-                  <button
-                    type="button"
-                    className="btn btn-primary btn-sm"
-                    onClick={() => handleOpenAuth('register')}
-                  >
-                    <UserPlus size={14} aria-hidden="true" />
-                    <span>Register</span>
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary btn-sm"
-                    onClick={() => handleOpenAuth('login')}
-                  >
-                    <span>Sign In</span>
-                  </button>
-                </div>
+                <span className="kbd-group" aria-hidden="true">
+                  <kbd className="kbd">{isMac ? '⌘' : 'Ctrl'}</kbd>
+                  <kbd className="kbd">K</kbd>
+                </span>
               )}
             </div>
+
+            {!user && (
+              <div className="topbar-actions">
+                <button type="button" className="btn btn-primary btn-sm" onClick={() => handleOpenAuth('register')}>
+                  <UserPlus size={14} aria-hidden="true" />
+                  <span>Register</span>
+                </button>
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleOpenAuth('login')}>
+                  <span>Sign In</span>
+                </button>
+              </div>
+            )}
           </div>
 
+          {showHero && (
+            <div className="hero-row">
+              <section className="hero-card" aria-labelledby="hero-title">
+                <svg className="hero-mountains" viewBox="0 0 800 300" preserveAspectRatio="none" aria-hidden="true">
+                  <defs>
+                    <linearGradient id="sbMountainFar" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#8b7cff" stopOpacity="0.28" />
+                      <stop offset="100%" stopColor="#2a2260" stopOpacity="0" />
+                    </linearGradient>
+                    <linearGradient id="sbMountainNear" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#5b4bc4" stopOpacity="0.32" />
+                      <stop offset="100%" stopColor="#140f33" stopOpacity="0.1" />
+                    </linearGradient>
+                  </defs>
+                  <path d="M0 230 L120 170 L210 200 L330 120 L420 170 L560 40 L650 110 L720 90 L800 130 L800 300 L0 300 Z" fill="url(#sbMountainFar)" />
+                  <path d="M0 270 L140 210 L260 245 L380 190 L500 235 L620 170 L720 220 L800 200 L800 300 L0 300 Z" fill="url(#sbMountainNear)" />
+                </svg>
+
+                <div className="hero-heading">
+                  <span className="hero-accent" aria-hidden="true" />
+                  <div>
+                    <h1 id="hero-title" className="hero-title">
+                      {greeting}
+                      {user ? `, ${user.username}` : ''}.
+                    </h1>
+                    <p className="hero-sub">Your files are encrypted before they leave this browser.</p>
+                  </div>
+                </div>
+
+                <div className="quick-actions">
+                  {quickActions.map(({ section, Icon, label }) => (
+                    <button
+                      type="button"
+                      key={section}
+                      className={`quick-tile ${activeSection === section ? 'is-current' : ''}`}
+                      onClick={() => handleNavClick(section)}
+                      aria-current={activeSection === section ? 'page' : undefined}
+                    >
+                      <Icon size={26} aria-hidden={true} />
+                      <span>{label}</span>
+                    </button>
+                  ))}
+                </div>
+              </section>
+
+              <aside className="status-widget" aria-label="Protection status">
+                <div className="status-widget-title">
+                  <span>Protection</span>
+                  <span className="nav-chip is-accent">{user ? 'Signed in' : 'Guest'}</span>
+                </div>
+                <div className="status-row">
+                  <span className="status-row-icon is-ok" aria-hidden="true">
+                    <Check size={18} strokeWidth={3} />
+                  </span>
+                  <div className="status-row-text">
+                    <div className="status-row-label">AES-256-GCM</div>
+                    <div className="status-row-sub">Authenticated, in-browser</div>
+                  </div>
+                </div>
+                <div className="status-row">
+                  <span className="status-row-icon" aria-hidden="true">
+                    <KeyRound size={18} />
+                  </span>
+                  <div className="status-row-text">
+                    <div className="status-row-label">Keys stay on this device</div>
+                    <div className="status-row-sub">The server never sees plaintext</div>
+                  </div>
+                </div>
+                <div className="status-row">
+                  <span className="status-row-icon" aria-hidden="true">
+                    <Users size={18} />
+                  </span>
+                  <div className="status-row-text">
+                    <div className="status-row-label">Sharing</div>
+                    <div className="status-row-sub">
+                      {user
+                        ? `${sharedWithMeList.length} received · ${sharedByMeList.length} sent`
+                        : 'Sign in to share with ECDH P-256'}
+                    </div>
+                  </div>
+                </div>
+              </aside>
+            </div>
+          )}
+
           {/* Active View Display */}
-          <section id={`panel-${activeSection}`} role="region">
+          <section id={`panel-${activeSection}`} role="region" aria-label="Active section">
             {logoutNotice && (
               <div style={{ marginBottom: '16px' }}>
                 <Banner variant="warning" title="Session Notice">
@@ -855,10 +721,11 @@ const AppContent: React.FC = () => {
             )}
           </section>
 
-          <footer style={{ marginTop: 'auto', paddingTop: '24px', fontSize: '0.75rem', color: 'var(--sb-text-muted)' }}>
-            <p>
-              <strong>Security Guarantee:</strong> Client-side AES-256-GCM encryption &amp; SHA-256 integrity verification. Keys and plaintext never leave browser memory.
-            </p>
+          <footer className="app-footer-pill">
+            <ShieldCheck size={16} aria-hidden="true" />
+            <span>
+              <strong>Security guarantee:</strong> AES-256-GCM encryption and SHA-256 integrity checks run in your browser. Keys and plaintext never leave it.
+            </span>
           </footer>
         </main>
       </div>

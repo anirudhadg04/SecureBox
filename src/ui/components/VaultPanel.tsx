@@ -391,7 +391,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
             justifyContent: 'space-between',
             padding: '8px 14px',
             marginBottom: '16px',
-            background: 'rgba(224, 242, 254, 0.7)',
+            background: 'var(--state-info-bg)',
             borderRadius: 'var(--sb-radius-sm)',
             border: '1px solid var(--sb-border-focus)',
             fontSize: '0.8125rem',
@@ -423,14 +423,14 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                 width: '42px',
                 height: '42px',
                 borderRadius: '50%',
-                background: 'var(--sb-primary)',
+                background: 'linear-gradient(135deg, #8b6cff, #4f46e5)',
                 color: '#fff',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 fontSize: '1rem',
                 fontWeight: 700,
-                boxShadow: '0 4px 10px rgba(29, 114, 254, 0.25)',
+                boxShadow: '0 0 18px -4px rgba(139, 108, 255, 0.8)',
               }}
             >
               {user ? user.username.slice(0, 2).toUpperCase() : 'SB'}
@@ -460,7 +460,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               <div className="stat-card-sub">Active encrypted files</div>
             </div>
             <div style={{ textAlign: 'right' }}>
-              <div style={{ fontSize: '0.75rem', fontWeight: 600, color: '#16a34a' }}>
+              <div style={{ fontSize: '0.75rem', fontWeight: 600, color: 'var(--state-success-text)' }}>
                 AES-256-GCM
               </div>
               <div style={{ fontSize: '0.6875rem', color: 'var(--sb-text-muted)' }}>
@@ -481,7 +481,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
               <div className="stat-card-sub">of {formatFileSize(quotaBytes)} quota</div>
             </div>
             <div style={{ textAlign: 'right' }}>
-              <div style={{ fontSize: '0.8125rem', fontWeight: 700, color: percentUsed > 80 ? '#dc2626' : 'var(--sb-text)' }}>
+              <div style={{ fontSize: '0.8125rem', fontWeight: 700, color: percentUsed > 80 ? 'var(--state-error-text)' : 'var(--sb-text)' }}>
                 {percentUsed}%
               </div>
               <div style={{ fontSize: '0.6875rem', color: 'var(--sb-text-muted)' }}>
@@ -735,7 +735,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                                 title="Copy 256-bit decryption key"
                                 style={{ padding: '2px 6px' }}
                               >
-                                {copiedKeyShareId === item.share_id ? <Check size={12} color="#16a34a" /> : <Copy size={12} />}
+                                {copiedKeyShareId === item.share_id ? <Check size={12} color="var(--state-success-text)" /> : <Copy size={12} />}
                               </button>
                             </div>
                           ) : (
