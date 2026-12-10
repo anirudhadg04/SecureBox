@@ -1,18 +1,30 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { LifeBuoy } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { RecoveryKitDisplay } from './KeySecurityPanel';
+import { Banner } from './common/Banner';
 
 /**
  * Shown once, app-wide, whenever a new recovery code is issued: at sign-up and after a recovery
  * (which voids the old code). It cannot be dismissed with Escape or a backdrop click, because a
- * code nobody saved is no use; "Done" unlocks once the user confirms they stored it.
+ * code nobody saved is no use. "Done" records the confirmation on the server; until then the kit
+ * is shown as not set up, and an abandoned one is replaced automatically on a later unlock.
  */
 export const RecoveryKitModal: React.FC = () => {
-  const { pendingRecoveryKit, dismissPendingRecoveryKit } = useAuth();
+  const { pendingRecoveryKit, confirmPendingRecoveryKit } = useAuth();
   const dialogRef = useModalA11y<HTMLDivElement>();
+  const [error, setError] = useState<string | null>(null);
   if (!pendingRecoveryKit) return null;
+
+  const confirm = async () => {
+    setError(null);
+    try {
+      await confirmPendingRecoveryKit();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not confirm. Check your connection and try again.');
+    }
+  };
 
   return (
     <div className="modal-backdrop">
@@ -27,7 +39,8 @@ export const RecoveryKitModal: React.FC = () => {
           Only you can unlock your files, so we can't reset access for you. If you ever reset your password, this code is how
           you get your files back.
         </p>
-        <RecoveryKitDisplay kit={pendingRecoveryKit} onDone={dismissPendingRecoveryKit} />
+        {error && <Banner variant="error">{error}</Banner>}
+        <RecoveryKitDisplay kit={pendingRecoveryKit} onDone={confirm} />
       </div>
     </div>
   );

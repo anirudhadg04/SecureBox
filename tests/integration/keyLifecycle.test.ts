@@ -116,6 +116,8 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
   afterEach(async () => {
     await h.unmount();
     h.cookieJar.clear();
+    // Every test signs in several times from one IP; keep tests independent of the per-minute limit.
+    resetRateLimitStore();
   });
 
   it('rotation keeps access to existing shares and new shares bind to the new key version', async () => {
@@ -264,8 +266,68 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     const secret = await parseRecoveryCode((kit as { code: string }).code);
     expect((await openKekWithRecovery(stored!.wrappedKek, secret, h.ctx().user!.id)).length).toBe(32);
 
-    await h.run(async (c) => c.dismissPendingRecoveryKit());
+    // Not relied on until the user confirms storing the code.
+    expect(stored!.confirmed).toBe(false);
+    await h.run((c) => c.confirmPendingRecoveryKit());
     expect(h.ctx().pendingRecoveryKit).toBeNull();
+    expect((await api.getRecoveryKit())!.confirmed).toBe(true);
+
+    // A confirmed kit is never replaced automatically, even by a racing tab.
+    expect(await api.saveRecoveryKit({ wrappedKek: stored!.wrappedKek, kind: 'code' }, { ifAbsent: true })).toBe(false);
+  }, 60_000);
+
+  it('concurrent tabs issuing a kit: only one code wins, and a stale tab cannot confirm the newer kit', async () => {
+    const jade = uniq('jade');
+    await h.mount();
+    await h.run((c) => c.register(jade, `${jade}@test.example`, PASSWORD));
+    await h.waitFor(() => h.ctx().pendingRecoveryKit !== null);
+    const first = await api.getRecoveryKit();
+
+    // A second tab racing to issue one while the first is still unconfirmed is refused.
+    expect(await api.saveRecoveryKit({ wrappedKek: first!.wrappedKek, kind: 'shamir', threshold: 2, shareCount: 3 }, { ifAbsent: true })).toBe(false);
+    expect(await api.getRecoveryKit()).toMatchObject({ kind: 'code', createdAt: first!.createdAt });
+
+    // An abandoned unconfirmed kit (older than the pending window) may be replaced.
+    getDatabase().prepare(`UPDATE recovery_kits SET created_at = ? WHERE wrapped_kek = ?`).run(Date.now() - 11 * 60 * 1000, first!.wrappedKek);
+    const replacement = (await api.getRecoveryKit())!;
+    expect(await api.saveRecoveryKit({ wrappedKek: replacement.wrappedKek, kind: 'code' }, { ifAbsent: true })).toBe(true);
+
+    // Confirming is bound to the exact kit: a different sealed KEK is refused.
+    await expect(api.confirmRecoveryKit('not-the-current-kit')).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 409);
+    expect((await api.getRecoveryKit())!.confirmed).toBe(false);
+  }, 60_000);
+
+  it('Lock and logout reach other tabs; an idle-style local lock does not', async () => {
+    const kira = uniq('kira');
+    await h.mount();
+    await h.run((c) => c.register(kira, `${kira}@test.example`, PASSWORD));
+    await h.waitFor(() => h.ctx().isVaultUnlocked);
+    const uid = h.ctx().user!.id;
+    const otherTab = new BroadcastChannel('securebox-vault');
+    const received: Array<{ type: string; userId?: string }> = [];
+    otherTab.onmessage = (e) => received.push(e.data);
+    try {
+      // This tab's explicit Lock is announced to other tabs.
+      await h.run(async (c) => c.lockVault());
+      await h.waitFor(() => received.some((m) => m.type === 'lock' && m.userId === uid));
+
+      // Another tab's Lock locks this one; a lock for a different account is ignored.
+      await h.run((c) => c.unlockVault(PASSWORD));
+      await h.waitFor(() => h.ctx().isVaultUnlocked);
+      otherTab.postMessage({ type: 'lock', userId: 'someone-else' });
+      await new Promise((r) => setTimeout(r, 100));
+      expect(h.ctx().isVaultUnlocked).toBe(true);
+      otherTab.postMessage({ type: 'lock', userId: uid });
+      await h.waitFor(() => !h.ctx().isVaultUnlocked);
+      expect(h.ctx().user).not.toBeNull();
+
+      // Another tab's logout signs this one out too.
+      otherTab.postMessage({ type: 'logout' });
+      await h.waitFor(() => h.ctx().user === null);
+      expect(h.ctx().logoutNotice).toMatch(/another tab/);
+    } finally {
+      otherTab.close();
+    }
   }, 60_000);
 
   it('a mistyped password is reported as such, and Lock forgets the keys without signing out', async () => {
@@ -310,6 +372,88 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     await h.waitFor(() => h.ctx().isVaultUnlocked);
   }, 60_000);
 
+  it('without a recovery code, the previous password moves the vault to the new one and issues a code', async () => {
+    const hana = uniq('hana');
+    await h.mount();
+    await h.run((c) => c.register(hana, `${hana}@test.example`, PASSWORD));
+    await h.waitFor(() => h.ctx().isVaultUnlocked);
+    const uid = h.ctx().user!.id;
+    // Simulate an account created before sign-up kits existed.
+    await api.deleteRecoveryKit();
+    const bytes = new TextEncoder().encode('hana notes');
+    const enc = await encryptDocument(bytes, { originalName: 'n.txt', mimeType: 'text/plain', size: bytes.length });
+    const keyHex = await exportKeyToHex(enc.key);
+    await api.uploadDocumentBinary(new Blob([enc.sboxBytes as BlobPart]), {
+      name: 'notes', plaintextSize: bytes.length, formatVersion: 1, fileCount: 1,
+      wrappedKeyOwner: await wrapOwnerKeyWithKek(keyHex, h.ctx().masterKek!, uid),
+    });
+
+    await resetPassword(`${hana}@test.example`, NEW_PASSWORD);
+    await h.unmount();
+    h.cookieJar.clear();
+    await h.mount();
+    await h.run((c) => c.login(hana, NEW_PASSWORD));
+    await h.waitFor(() => h.ctx().vaultLockReason === 'password_mismatch');
+    expect(await api.getRecoveryKit()).toBeNull();
+
+    await expect(h.run((c) => c.migrateFromPreviousPassword('Not!ThePass1', NEW_PASSWORD))).rejects.toThrow(/isn't the password/);
+    await expect(h.run((c) => c.migrateFromPreviousPassword(PASSWORD, 'Wrong!Current1'))).rejects.toThrow(/Incorrect current password/);
+
+    const r = await h.run((c) => c.migrateFromPreviousPassword(PASSWORD, NEW_PASSWORD));
+    expect(r.documents).toBe(1);
+    await h.waitFor(() => h.ctx().isVaultUnlocked && h.ctx().pendingRecoveryKit !== null);
+    const { documents } = await api.listDocuments();
+    expect(await unwrapOwnerKeyWithKek(documents[0].wrapped_key_owner, h.ctx().masterKek!, uid)).toBe(keyHex);
+    const kit = await api.getRecoveryKit();
+    const code = (h.ctx().pendingRecoveryKit as { code: string }).code;
+    expect((await openKekWithRecovery(kit!.wrappedKek, await parseRecoveryCode(code), uid)).length).toBe(32);
+
+    // From now on the new password opens it directly.
+    await h.run((c) => c.logout());
+    await h.run((c) => c.login(hana, NEW_PASSWORD));
+    await h.waitFor(() => h.ctx().isVaultUnlocked);
+  }, 120_000);
+
+  it('with nothing left to open the vault, starting fresh clears it and creates a working one', async () => {
+    const bob = await makeBob();
+    const ivan = uniq('ivan');
+    await h.mount();
+    await h.run((c) => c.register(ivan, `${ivan}@test.example`, PASSWORD));
+    await h.waitFor(() => h.ctx().isVaultUnlocked);
+    const uid = h.ctx().user!.id;
+    const bytes = new TextEncoder().encode('ivan file');
+    const enc = await encryptDocument(bytes, { originalName: 'i.txt', mimeType: 'text/plain', size: bytes.length });
+    await api.uploadDocumentBinary(new Blob([enc.sboxBytes as BlobPart]), {
+      name: 'ifile', plaintextSize: bytes.length, formatVersion: 1, fileCount: 1,
+      wrappedKeyOwner: await wrapOwnerKeyWithKek(await exportKeyToHex(enc.key), h.ctx().masterKek!, uid),
+    });
+    const incoming = await bob.shareNewDocument(ivan, 'for ivan before reset');
+    expect(incoming.status).toBe(201);
+
+    await resetPassword(`${ivan}@test.example`, NEW_PASSWORD);
+    await h.unmount();
+    h.cookieJar.clear();
+    await h.mount();
+    await h.run((c) => c.login(ivan, NEW_PASSWORD));
+    await h.waitFor(() => h.ctx().vaultLockReason === 'password_mismatch');
+
+    await expect(h.run((c) => c.startFreshVault('Wrong!Current1'))).rejects.toThrow(/Incorrect password/);
+    // The server insists on the exact confirmation phrase, whatever the client does.
+    await expect(api.resetVault(NEW_PASSWORD, 'yes')).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 400);
+    expect((await api.listDocuments()).documents).toHaveLength(1);
+
+    const r = await h.run((c) => c.startFreshVault(NEW_PASSWORD));
+    expect(r.deletedDocuments).toBe(1);
+    await h.waitFor(() => h.ctx().isVaultUnlocked && h.ctx().pendingRecoveryKit !== null);
+    expect((await api.listDocuments()).documents).toHaveLength(0);
+    expect((await api.listSharedWithMe()).shares).toHaveLength(0);
+    // Bob's own document is untouched, and he can share to Ivan's new key.
+    expect(getDatabase().prepare(`SELECT 1 FROM documents WHERE id = ?`).get(incoming.documentId)).toBeTruthy();
+    const again = await bob.shareNewDocument(ivan, 'for ivan after reset');
+    expect(again.status).toBe(201);
+    expect(await openShared(again.documentId)).toBe('for ivan after reset');
+  }, 120_000);
+
   it('M-of-N shares recover the vault, and the server refuses a partial re-key', async () => {
     const dave = uniq('dave');
     await h.mount();
@@ -336,8 +480,12 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     // Server-side integrity: a re-key that omits a document is rejected atomically.
     const kp = await api.getMyKeypair();
     await expect(
-      api.rekeyVault({ encryptedPrivateKey: kp!.encryptedPrivateKey, history: [], documents: [], recoveryKit: null })
+      api.rekeyVault({ password: PASSWORD, encryptedPrivateKey: kp!.encryptedPrivateKey, history: [], documents: [], recoveryKit: null })
     ).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 409);
+    // A session alone cannot overwrite the vault's keys: the password is required.
+    await expect(
+      api.rekeyVault({ password: 'Wrong!Pass9', encryptedPrivateKey: kp!.encryptedPrivateKey, history: [], documents: [], recoveryKit: null })
+    ).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 403);
     expect(await api.getRecoveryKit()).toMatchObject({ kind: 'shamir', threshold: 2, shareCount: 3 });
 
     await resetPassword(`${dave}@test.example`, NEW_PASSWORD);

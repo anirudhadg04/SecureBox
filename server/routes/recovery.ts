@@ -1,6 +1,8 @@
 import { Router, Response } from 'express';
 import { getDatabase } from '../db';
-import { isValidKekEnvelopePayload } from '../crypto';
+import fs from 'fs';
+import { isValidKekEnvelopePayload, verifyPassword } from '../crypto';
+import { resolveStoragePath } from './documents';
 import { AuthenticatedRequest, createRateLimiter, requireAuth, requireCsrf } from '../middleware';
 import { audit } from '../audit';
 
@@ -33,14 +35,30 @@ function parseKit(body: KitBody | null | undefined): ValidKit | null {
   return null;
 }
 
+/** New kits start unconfirmed: they protect nothing until the user confirms storing the code. */
 function upsertKit(userId: string, kit: ValidKit, now: number): void {
   getDatabase().prepare(`
-    INSERT INTO recovery_kits (user_id, wrapped_kek, kind, threshold, share_count, created_at)
-    VALUES (?, ?, ?, ?, ?, ?)
+    INSERT INTO recovery_kits (user_id, wrapped_kek, kind, threshold, share_count, created_at, confirmed_at)
+    VALUES (?, ?, ?, ?, ?, ?, NULL)
     ON CONFLICT(user_id) DO UPDATE SET
       wrapped_kek = excluded.wrapped_kek, kind = excluded.kind, threshold = excluded.threshold,
-      share_count = excluded.share_count, created_at = excluded.created_at
+      share_count = excluded.share_count, created_at = excluded.created_at, confirmed_at = NULL
   `).run(userId, kit.wrappedKek, kit.kind, kit.threshold, kit.shareCount, now);
+}
+
+/**
+ * An unconfirmed kit younger than this blocks automatic issuing, so two tabs can never each show a
+ * different code. Older unconfirmed kits are treated as abandoned (the code was never saved).
+ */
+export const PENDING_KIT_TTL_MS = 10 * 60 * 1000;
+
+/** Verifies the caller's account password; used before irreversible key operations. */
+async function checkPassword(userId: string, password: unknown): Promise<boolean> {
+  if (typeof password !== 'string' || !password) return false;
+  const row = getDatabase().prepare(`SELECT password_hash, password_salt FROM users WHERE id = ?`).get(userId) as
+    | { password_hash: string; password_salt: string }
+    | undefined;
+  return !!row && (await verifyPassword(password, row.password_salt, row.password_hash));
 }
 
 /**
@@ -49,9 +67,9 @@ function upsertKit(userId: string, kit: ValidKit, now: number): void {
  */
 recoveryRouter.get('/kit', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
   const row = getDatabase().prepare(`
-    SELECT wrapped_kek, kind, threshold, share_count, created_at FROM recovery_kits WHERE user_id = ?
+    SELECT wrapped_kek, kind, threshold, share_count, created_at, confirmed_at FROM recovery_kits WHERE user_id = ?
   `).get(req.user!.id) as
-    | { wrapped_kek: string; kind: 'code' | 'shamir'; threshold: number | null; share_count: number | null; created_at: number }
+    | { wrapped_kek: string; kind: 'code' | 'shamir'; threshold: number | null; share_count: number | null; created_at: number; confirmed_at: number | null }
     | undefined;
   if (!row) {
     res.status(404).json({ error: 'No recovery kit has been created for this account.' });
@@ -63,12 +81,15 @@ recoveryRouter.get('/kit', requireAuth, (req: AuthenticatedRequest, res: Respons
     threshold: row.threshold,
     shareCount: row.share_count,
     createdAt: row.created_at,
+    confirmed: row.confirmed_at !== null,
   });
 });
 
 /**
- * PUT /api/recovery/kit
+ * PUT /api/recovery/kit   { wrappedKek, kind, threshold?, shareCount?, ifAbsent? }
  * Creates or replaces the caller's recovery kit. Replacing invalidates the previous code/shares.
+ * With ifAbsent, the write is refused (409) if a confirmed kit, or a recent unconfirmed one,
+ * already exists; the check and the write are one transaction.
  */
 recoveryRouter.put('/kit', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
   const userId = req.user!.id;
@@ -78,9 +99,47 @@ recoveryRouter.put('/kit', requireAuth, requireCsrf, (req: AuthenticatedRequest,
     res.status(400).json({ error: 'Invalid recovery kit.' });
     return;
   }
-  upsertKit(userId, kit, Date.now());
+  const now = Date.now();
+  const db = getDatabase();
+  const written = db.transaction(() => {
+    if (req.body?.ifAbsent === true) {
+      const existing = db.prepare(`SELECT created_at, confirmed_at FROM recovery_kits WHERE user_id = ?`).get(userId) as
+        | { created_at: number; confirmed_at: number | null }
+        | undefined;
+      if (existing && (existing.confirmed_at !== null || now - existing.created_at < PENDING_KIT_TTL_MS)) return false;
+    }
+    upsertKit(userId, kit, now);
+    return true;
+  })();
+  if (!written) {
+    res.status(409).json({ error: 'A recovery kit already exists.' });
+    return;
+  }
   audit(req, { userId, action: 'recovery.kit_create', resourceType: 'recovery_kit', resourceId: userId, status: 'success', details: { kind: kit.kind, threshold: kit.threshold, shareCount: kit.shareCount } });
   res.json({ message: 'Recovery kit saved.', kind: kit.kind });
+});
+
+/**
+ * POST /api/recovery/kit/confirm   { wrappedKek }
+ * Marks the kit as stored by the user. Identified by its sealed KEK so a stale tab can never
+ * confirm a newer kit whose code it never showed.
+ */
+recoveryRouter.post('/kit/confirm', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+  const userId = req.user!.id;
+  const wrappedKek = req.body?.wrappedKek;
+  if (typeof wrappedKek !== 'string' || !wrappedKek) {
+    res.status(400).json({ error: 'wrappedKek required.' });
+    return;
+  }
+  const result = getDatabase()
+    .prepare(`UPDATE recovery_kits SET confirmed_at = ? WHERE user_id = ? AND wrapped_kek = ?`)
+    .run(Date.now(), userId, wrappedKek);
+  audit(req, { userId, action: 'recovery.kit_confirm', resourceType: 'recovery_kit', resourceId: userId, status: result.changes ? 'success' : 'failure' });
+  if (!result.changes) {
+    res.status(409).json({ error: 'This recovery code has been replaced by a newer one.' });
+    return;
+  }
+  res.json({ message: 'Recovery kit confirmed.' });
 });
 
 /**
@@ -103,7 +162,8 @@ class RekeyAbort extends Error {
  * POST /api/recovery/rekey
  * After the client recovers its old KEK (via the recovery secret) it re-wraps every stored key
  * under the KEK from the new password and submits them here in one atomic swap:
- *   { encryptedPrivateKey: string | null,
+ *   { password: string,            // current account password, verified here
+ *     encryptedPrivateKey: string | null,
  *     history: [{ keyVersion, encryptedPrivateKey }],
  *     documents: [{ id, wrappedKeyOwner }],
  *     recoveryKit: { wrappedKek, kind, threshold?, shareCount? } | null }
@@ -111,9 +171,16 @@ class RekeyAbort extends Error {
  * re-key can never leave some items under the old KEK. The old kit is always discarded
  * because it seals the old KEK.
  */
-recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
-  const { encryptedPrivateKey = null, history = [], documents = [], recoveryKit = null } = req.body ?? {};
+  const { password, encryptedPrivateKey = null, history = [], documents = [], recoveryKit = null } = req.body ?? {};
+
+  // Overwriting every wrapped key is irreversible: a stolen session alone must not be enough.
+  if (!(await checkPassword(userId, password))) {
+    audit(req, { userId, action: 'recovery.rekey', resourceType: 'user', resourceId: userId, status: 'denied', details: { reason: 'bad_password' } });
+    res.status(403).json({ error: 'Incorrect password.' });
+    return;
+  }
 
   const shapeOk =
     (encryptedPrivateKey === null || isValidKekEnvelopePayload(encryptedPrivateKey)) &&
@@ -179,4 +246,62 @@ recoveryRouter.post('/rekey', rekeyLimiter, requireAuth, requireCsrf, (req: Auth
 
   audit(req, { userId, action: 'recovery.rekey', resourceType: 'user', resourceId: userId, status: 'success', details: { documents: documents.length, retiredVersions: history.length, newKit: !!kit } });
   res.json({ message: 'Vault keys re-wrapped under your new password.', documents: documents.length, newKit: !!kit });
+});
+
+/**
+ * POST /api/recovery/reset-vault   { password, confirm: "DELETE MY VAULT" }
+ * Last resort when the vault can be opened by neither the previous password nor a recovery kit.
+ * Those documents are already unreadable by anyone, so this frees the account to start over:
+ * it deletes the caller's documents (and the shares on them), the incoming shares wrapped to the
+ * lost key, the sharing keypair and its history, and the recovery kit. It cannot touch anyone
+ * else's data. Requires the current password and an explicit confirmation phrase.
+ */
+export const RESET_VAULT_CONFIRMATION = 'DELETE MY VAULT';
+
+recoveryRouter.post('/reset-vault', rekeyLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const { password, confirm } = req.body ?? {};
+  if (typeof password !== 'string' || !password || confirm !== RESET_VAULT_CONFIRMATION) {
+    audit(req, { userId, action: 'recovery.reset_vault', resourceType: 'user', resourceId: userId, status: 'failure', details: { reason: 'invalid_request' } });
+    res.status(400).json({ error: 'Password and confirmation are required.' });
+    return;
+  }
+
+  const db = getDatabase();
+  if (!(await checkPassword(userId, password))) {
+    audit(req, { userId, action: 'recovery.reset_vault', resourceType: 'user', resourceId: userId, status: 'denied', details: { reason: 'bad_password' } });
+    res.status(403).json({ error: 'Incorrect password.' });
+    return;
+  }
+
+  let paths: string[] = [];
+  let documents = 0;
+  try {
+    db.transaction(() => {
+      const docs = db.prepare(`SELECT storage_path FROM documents WHERE owner_id = ?`).all(userId) as Array<{ storage_path: string }>;
+      paths = docs.map((d) => d.storage_path);
+      documents = docs.length;
+      db.prepare(`DELETE FROM documents WHERE owner_id = ?`).run(userId); // cascades to outgoing shares
+      db.prepare(`DELETE FROM document_shares WHERE recipient_id = ?`).run(userId);
+      db.prepare(`DELETE FROM user_keypair_history WHERE user_id = ?`).run(userId);
+      db.prepare(`DELETE FROM user_keypairs WHERE user_id = ?`).run(userId);
+      db.prepare(`DELETE FROM recovery_kits WHERE user_id = ?`).run(userId);
+    })();
+  } catch {
+    audit(req, { userId, action: 'recovery.reset_vault', resourceType: 'user', resourceId: userId, status: 'failure', details: { reason: 'server_error' } });
+    res.status(500).json({ error: 'Vault reset failed. No changes were made.' });
+    return;
+  }
+
+  // Ciphertext files go after the commit; a leftover file is unreadable and unreferenced.
+  for (const p of paths) {
+    try {
+      fs.unlinkSync(resolveStoragePath(p));
+    } catch {
+      // Already gone or not removable; the database no longer references it.
+    }
+  }
+
+  audit(req, { userId, action: 'recovery.reset_vault', resourceType: 'user', resourceId: userId, status: 'success', details: { documents } });
+  res.json({ message: 'Vault reset.', documents });
 });

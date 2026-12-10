@@ -154,12 +154,19 @@ export function initSchema(db: Database.Database): void {
   `);
 
   migrateAddColumn(db, 'document_shares', 'recipient_key_version', 'INTEGER NOT NULL DEFAULT 1');
+  // A kit counts as protection only once the user confirms they stored the code. Kits that existed
+  // before this column were created through an explicit, confirmed flow, so mark them confirmed.
+  if (migrateAddColumn(db, 'recovery_kits', 'confirmed_at', 'INTEGER')) {
+    db.exec(`UPDATE recovery_kits SET confirmed_at = created_at WHERE confirmed_at IS NULL`);
+  }
 }
 
 /** Idempotent ALTER TABLE ADD COLUMN for databases created before a column existed. */
-function migrateAddColumn(db: Database.Database, table: string, column: string, definition: string): void {
+function migrateAddColumn(db: Database.Database, table: string, column: string, definition: string): boolean {
   const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
   if (!cols.some((c) => c.name === column)) {
     db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    return true;
   }
+  return false;
 }

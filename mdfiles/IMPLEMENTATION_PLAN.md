@@ -11,7 +11,7 @@ This plan breaks down the remaining security hardening, correctness fixes, and f
 ### Tasks
 1. **Client-Side Master Key Derivation (KEK):**
    - Derive a 256-bit Key Encryption Key (KEK) in the browser from the user's passphrase/vault secret using `PBKDF2-SHA-256` or `HKDF` with a per-user salt.
-   - Keep the KEK strictly in memory inside `AuthContext` (`src/ui/context/AuthContext.tsx`) and wipe it on `sessionEpoch` increment / logout / `401`.
+   - Keep the KEK in memory inside `AuthContext` (`src/ui/context/AuthContext.tsx`) and wipe it on `sessionEpoch` increment / logout / `401`. (Superseded: it is now also kept as a non-extractable key in IndexedDB for the browser session; see SECURITY.md, "Session unlock".)
 2. **Encrypt ECDH Private Key Before Upload:**
    - Update `src/core/crypto/sharingKeyUtils.ts` and `src/ui/context/AuthContext.tsx` so the user's ECDH P-256 private JWK is encrypted with AES-256-GCM using the client-side KEK (producing `{ iv, ciphertext }`) before calling `POST /api/sharing/keypair`.
    - On login / `GET /api/sharing/keypair`, unwrap the private key locally using the KEK.

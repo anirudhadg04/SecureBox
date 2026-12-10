@@ -5,5 +5,7 @@ export default defineConfig({
     environment: 'node',
     globals: true,
     include: ['tests/**/*.{test,spec}.ts'],
+    // Never touch ./data (the real dev/Docker database); see tests/setup/isolatedStorage.ts.
+    setupFiles: ['tests/setup/isolatedStorage.ts'],
   },
 });
