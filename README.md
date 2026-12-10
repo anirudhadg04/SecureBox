@@ -122,6 +122,20 @@ npm run dev
 
 Open [http://localhost:3000](http://localhost:3000) in your browser.
 
+### Password Reset Email (SMTP)
+"Forgot password" emails a single-use reset link (valid 15 minutes, max 3 requests per account per 15 minutes). The token travels in the URL fragment (`/#reset-token=...`), so it never reaches server or proxy logs. Configure SMTP in `.env` (git-ignored):
+
+```bash
+SMTP_HOST=smtp.gmail.com
+SMTP_PORT=465
+SMTP_SECURE=true
+SMTP_USER=you@gmail.com
+SMTP_PASS=your16charapppassword   # Google App Password, not your Gmail password
+APP_BASE_URL=http://localhost:3000  # public URL used in the link
+```
+
+For Gmail, enable 2-Step Verification and create an App Password at https://myaccount.google.com/apppasswords. If SMTP is not configured, no email is sent and the server logs a warning.
+
 ### Type Check & Automated Tests
 ```bash
 npx tsc --noEmit
@@ -137,7 +151,7 @@ NODE_ENV=production npm start
 Compiles TypeScript, outputs the production frontend bundle to `dist/`, and serves the full application on port `3001`.
 
 ### Docker Deployment
-A multi-stage `Dockerfile` and `docker-compose.yml` are included for single-container production deployments (runs as a non-root `node` user with persistent `/app/data` storage and an `/api/health` healthcheck):
+A multi-stage `Dockerfile` and `docker-compose.yml` are included for single-container deployments (runs as a non-root `node` user, stores SQLite and `.sbox` files in `./data` on your host system via `./data:/app/data`, and includes an `/api/health` healthcheck):
 
 ```bash
 # Build and start with Docker Compose

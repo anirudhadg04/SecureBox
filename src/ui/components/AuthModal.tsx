@@ -5,22 +5,27 @@ import { Banner } from './common/Banner';
 import { api } from '../../services/api';
 import { useModalA11y } from '../hooks/useModalA11y';
 
+export type AuthModalMode = 'login' | 'register' | 'forgot';
+
 interface AuthModalProps {
-  initialMode?: 'login' | 'register' | 'forgot';
+  initialMode?: AuthModalMode;
+  /** Token from an emailed reset link; opens the "set new password" form directly. */
+  initialResetToken?: string;
   onClose?: () => void;
 }
 
-export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onClose }) => {
+export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', initialResetToken = '', onClose }) => {
   const dialogRef = useModalA11y<HTMLDivElement>(onClose);
-  const [mode, setMode] = useState<'login' | 'register' | 'forgot'>(initialMode);
+  const [mode, setMode] = useState<AuthModalMode>(initialResetToken ? 'forgot' : initialMode);
   const [identifier, setIdentifier] = useState('');
   const [username, setUsername] = useState('');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
-  const [resetToken, setResetToken] = useState('');
+  const [resetToken, setResetToken] = useState(initialResetToken);
   const [newPassword, setNewPassword] = useState('');
+  const [confirmNewPassword, setConfirmNewPassword] = useState('');
 
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
@@ -80,10 +85,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onC
   const handleResetPassword = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
+    if (newPassword !== confirmNewPassword) {
+      setError('Passwords do not match.');
+      return;
+    }
     setLoading(true);
     try {
-      const res = await api.resetPassword(resetToken, newPassword);
+      const res = await api.resetPassword(resetToken.trim(), newPassword);
       setSuccessMsg(res.message);
+      setResetToken('');
+      setNewPassword('');
+      setConfirmNewPassword('');
       setMode('login');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to reset password.');
@@ -121,7 +133,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onC
         <p className='panel-subtitle'>
           {mode === 'login' && 'Zero-knowledge private storage and encrypted sharing.'}
           {mode === 'register' && 'Password hashed with PBKDF2-SHA512. No plaintext stored.'}
-          {mode === 'forgot' && 'Request a secure single-use recovery token.'}
+          {mode === 'forgot' && (resetToken ? 'Choose a new password for your account.' : "We'll email you a single-use reset link.")}
         </p>
       </div>
 
@@ -349,8 +361,11 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onC
 
               <button type='submit' className='btn btn-primary' style={{ width: '100%', justifyContent: 'center' }} disabled={loading}>
                 <ArrowRight size={16} aria-hidden='true' />
-                <span>{loading ? 'Requesting...' : 'Send Recovery Token'}</span>
+                <span>{loading ? 'Sending...' : 'Email Me a Reset Link'}</span>
               </button>
+              <p style={{ marginTop: '12px', fontSize: '0.8rem', color: 'var(--text-secondary)', textAlign: 'center' }}>
+                The link expires in 15 minutes. Check your spam folder if it doesn't arrive.
+              </p>
             </form>
           ) : (
             <form onSubmit={handleResetPassword}>
@@ -369,7 +384,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onC
                 />
               </div>
 
-              <div className='form-group' style={{ marginBottom: '16px' }}>
+              <div className='form-group' style={{ marginBottom: '12px' }}>
                 <label className='form-label' htmlFor='reset-new-password'>
                   New Password (min 8 chars)
                 </label>
@@ -378,6 +393,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onC
                   type='password'
                   required
                   minLength={8}
+                  maxLength={128}
                   className='form-input'
                   value={newPassword}
                   onChange={(e) => setNewPassword(e.target.value)}
@@ -386,9 +402,27 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', onC
                 />
               </div>
 
+              <div className='form-group' style={{ marginBottom: '16px' }}>
+                <label className='form-label' htmlFor='reset-confirm-password'>
+                  Confirm New Password
+                </label>
+                <input
+                  id='reset-confirm-password'
+                  type='password'
+                  required
+                  minLength={8}
+                  maxLength={128}
+                  className='form-input'
+                  value={confirmNewPassword}
+                  onChange={(e) => setConfirmNewPassword(e.target.value)}
+                  placeholder='••••••••••••'
+                  disabled={loading}
+                />
+              </div>
+
               <button type='submit' className='btn btn-primary' style={{ width: '100%', justifyContent: 'center' }} disabled={loading}>
                 <KeyRound size={16} aria-hidden='true' />
-                <span>Set New Password</span>
+                <span>{loading ? 'Saving...' : 'Set New Password'}</span>
               </button>
             </form>
           )}

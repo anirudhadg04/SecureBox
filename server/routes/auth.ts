@@ -10,8 +10,13 @@ import {
   SESSION_MAX_AGE_MS,
 } from '../middleware';
 import { audit } from '../audit';
+import { buildPasswordResetEmail, canSendMail, sendMail } from '../mailer';
 
 export const authRouter = Router();
+
+const RESET_TOKEN_TTL_MINUTES = 15;
+const RESET_THROTTLE_WINDOW_MS = 15 * 60 * 1000;
+const RESET_THROTTLE_MAX = 3;
 
 // Rate limiter for auth attempts: max 10 requests per minute per IP
 const authLimiter = createRateLimiter(60 * 1000, 10, 'Too many authentication attempts. Please wait a minute.');
@@ -260,7 +265,7 @@ authRouter.get('/me', (req: AuthenticatedRequest, res: Response): void => {
 authRouter.post('/forgot-password', authLimiter, (req: AuthenticatedRequest, res: Response): void => {
   const { email } = req.body;
   // Always return identical generic success message to prevent account enumeration
-  const genericSuccess = 'If an account matches that email, a password reset token has been generated.';
+  const genericSuccess = 'If an account matches that email, a password reset link has been sent to it.';
 
   if (!email || typeof email !== 'string') {
     res.json({ message: genericSuccess });
@@ -269,21 +274,47 @@ authRouter.post('/forgot-password', authLimiter, (req: AuthenticatedRequest, res
 
   const cleanEmail = email.trim().toLowerCase();
   const db = getDatabase();
-  const user = db.prepare(`SELECT id FROM users WHERE lower(email) = ?`).get(cleanEmail) as { id: string } | undefined;
+  const user = db.prepare(`SELECT id, email FROM users WHERE lower(email) = ?`).get(cleanEmail) as
+    | { id: string; email: string }
+    | undefined;
 
   if (user) {
+    const now = Date.now();
+
+    // Per-account throttle so the endpoint can't be used to flood someone's inbox from many IPs.
+    const recent = db
+      .prepare(`SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ? AND created_at > ?`)
+      .get(user.id, now - RESET_THROTTLE_WINDOW_MS) as { n: number };
+    if (recent.n >= RESET_THROTTLE_MAX) {
+      audit(req, { userId: user.id, action: 'auth.password_reset_request', resourceType: 'user', resourceId: user.id, status: 'failure', details: { reason: 'throttled' } });
+      res.json({ message: genericSuccess });
+      return;
+    }
+
     const rawResetToken = generateSecureToken();
     const tokenHash = hashToken(rawResetToken);
     const resetId = generateUuid();
-    const now = Date.now();
-    const expiresAt = now + 15 * 60 * 1000; // 15 minutes
+    const expiresAt = now + RESET_TOKEN_TTL_MINUTES * 60 * 1000;
 
-    db.prepare(`
-      INSERT INTO password_resets (id, user_id, token_hash, expires_at, used, created_at)
-      VALUES (?, ?, ?, ?, 0, ?)
-    `).run(resetId, user.id, tokenHash, expiresAt, now);
+    db.transaction(() => {
+      // Only the newest link is valid: retire any earlier unused tokens for this account.
+      db.prepare(`UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0`).run(user.id);
+      db.prepare(`
+        INSERT INTO password_resets (id, user_id, token_hash, expires_at, used, created_at)
+        VALUES (?, ?, ?, ?, 0, ?)
+      `).run(resetId, user.id, tokenHash, expiresAt, now);
+    })();
 
     audit(req, { userId: user.id, action: 'auth.password_reset_request', resourceType: 'user', resourceId: user.id, status: 'success' });
+
+    // Fire-and-forget: awaiting SMTP would make "account exists" responses measurably slower.
+    if (canSendMail()) {
+      sendMail(buildPasswordResetEmail(user.email, rawResetToken, RESET_TOKEN_TTL_MINUTES)).catch((err) => {
+        console.error('[SecureBox] Failed to send password reset email:', err instanceof Error ? err.message : 'unknown error');
+      });
+    } else {
+      console.warn('[SecureBox] Password reset requested but SMTP is not configured (set SMTP_* in .env). No email sent.');
+    }
 
     // Without an email transport, local development can opt in to receiving the token in the response.
     // Never in production, and never unless explicitly enabled.
@@ -304,8 +335,8 @@ authRouter.post('/forgot-password', authLimiter, (req: AuthenticatedRequest, res
 authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const { token, newPassword } = req.body;
 
-  if (!token || typeof token !== 'string' || !newPassword || typeof newPassword !== 'string' || newPassword.length < 8) {
-    res.status(400).json({ error: 'Valid reset token and password (min 8 chars) required.' });
+  if (!token || typeof token !== 'string' || !newPassword || typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+    res.status(400).json({ error: 'Valid reset token and password (8-128 chars) required.' });
     return;
   }
 
