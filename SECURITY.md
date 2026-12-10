@@ -28,6 +28,8 @@
 
 ### C. Vault Key (KEK) Custody
 - The vault Key Encryption Key is derived in the browser with PBKDF2-SHA256 (600,000 iterations) from the account password and the immutable user ID. It never leaves the browser and is wiped on logout, session expiry or account switch.
+- **Session unlock**: once unlocked, the KEK is kept for the current browser session as a *non-extractable* `CryptoKey` in IndexedDB, so a page reload does not ask for the password again. Page script can use the key but cannot read its bytes. A `sessionStorage` marker ties it to the browser session (a key left from a previous session is deleted on the next load), and it is wiped on logout, on "Lock", and after 15 minutes without activity, which also locks the open tab. Trade-off: while the session is live, someone with access to the unlocked browser profile can use the vault without the password, the same as with the open tab.
+- **Recovery code**: a recovery code is issued at sign-up and must be acknowledged before continuing, because an email password reset cannot unseal a zero-knowledge vault. Unlocking with the correct new password then offers recovery; a mistyped password is reported only as incorrect.
 - Every stored secret is an AES-256-GCM envelope under the KEK, bound by AAD to its purpose and owner: document owner keys (`SecureBox:OwnerDocKey:v1:<userId>`) and ECDH private keys (`SecureBox:PrivateJwk:v1:<userId>`). The server validates the envelope shape (strict base64, 12-byte IV, at least 16 bytes of ciphertext) and refuses anything else, including raw hex keys and plaintext JWKs.
 - A password that cannot open the stored keys does **not** mark the vault as unlocked; the UI reports the mismatch and points to the recovery kit.
 

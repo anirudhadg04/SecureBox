@@ -17,6 +17,7 @@ import { EncryptPanel } from './ui/components/EncryptPanel';
 import { DecryptPanel } from './ui/components/DecryptPanel';
 import { VaultPanel } from './ui/components/VaultPanel';
 import { AuthModal } from './ui/components/AuthModal';
+import { RecoveryKitModal } from './ui/components/RecoveryKitModal';
 import { AuthProvider, useAuth } from './ui/context/AuthContext';
 import { api, SharedDocumentItem, SharedByMeDocumentItem } from './services/api';
 import { Banner } from './ui/components/common/Banner';
@@ -861,6 +862,8 @@ const AppContent: React.FC = () => {
           </footer>
         </main>
       </div>
+
+      <RecoveryKitModal />
 
       {/* Auth Modal */}
       {showAuthModal && (

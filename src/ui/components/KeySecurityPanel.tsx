@@ -1,9 +1,8 @@
 import React, { useEffect, useId, useState } from 'react';
-import { KeyRound, LifeBuoy, RefreshCcw, Copy, Download, Check, ChevronDown, ShieldCheck, ShieldAlert, X } from 'lucide-react';
+import { KeyRound, RefreshCcw, Copy, Download, Check, ChevronDown, ShieldCheck, ShieldAlert, X } from 'lucide-react';
 import { useAuth, RecoveryKitOutput } from '../context/AuthContext';
 import { api, RecoveryKitRecord } from '../../services/api';
 import { Banner } from './common/Banner';
-import { combineRecoveryShares, parseRecoveryCode } from '../../core/recovery/recoveryKit';
 
 /**
  * Shows a freshly generated recovery code or share set exactly once, with copy and download.
@@ -74,99 +73,6 @@ export const RecoveryKitDisplay: React.FC<{ kit: RecoveryKitOutput; onDone: () =
         </button>
       </div>
     </div>
-  );
-};
-
-/** Recovery form shown while the vault is locked (e.g. after a password reset). */
-const RecoverVaultForm: React.FC = () => {
-  const { recoverVault } = useAuth();
-  const [password, setPassword] = useState('');
-  const [secretText, setSecretText] = useState('');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const [result, setResult] = useState<{ documents: number; newKit: RecoveryKitOutput | null } | null>(null);
-  const ids = { pw: useId(), secret: useId(), help: useId() };
-
-  // Shares are prefixed SBRS-; a single code is SBRC-. Detect instead of asking.
-  const isShares = /SBRS-/i.test(secretText);
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setError(null);
-    setBusy(true);
-    try {
-      const secret = isShares
-        ? await combineRecoveryShares(secretText.split(/\r?\n/).filter((l) => l.trim()))
-        : await parseRecoveryCode(secretText);
-      try {
-        setResult(await recoverVault(password, secret));
-      } finally {
-        secret.fill(0);
-      }
-      setPassword('');
-      setSecretText('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Recovery failed.');
-    } finally {
-      setBusy(false);
-    }
-  };
-
-  if (result) {
-    return (
-      <div>
-        <Banner variant="success" title="Vault recovered">
-          Re-wrapped {result.documents} document key{result.documents === 1 ? '' : 's'} under your current password. Your old
-          recovery {result.newKit?.mode === 'shamir' ? 'shares are' : 'code is'} now invalid; here is the replacement.
-        </Banner>
-        {result.newKit && <RecoveryKitDisplay kit={result.newKit} onDone={() => setResult(null)} />}
-      </div>
-    );
-  }
-
-  return (
-    <form onSubmit={submit} aria-describedby={ids.help} className="ks-tile ks-tile-wide">
-      <p id={ids.help} className="ks-muted">
-        Your vault is still sealed under your old password. Paste your recovery code, or your shares one per line, to re-protect
-        it under your current password.
-      </p>
-      {error && <Banner variant="error" title="Recovery failed">{error}</Banner>}
-      <div className="form-group">
-        <label className="form-label" htmlFor={ids.secret}>
-          {isShares ? 'Recovery shares' : 'Recovery code or shares'}
-        </label>
-        <textarea
-          id={ids.secret}
-          className="form-input ks-input"
-          rows={isShares ? 4 : 2}
-          spellCheck={false}
-          autoComplete="off"
-          placeholder={'SBRC-XXXX-XXXX-…\n(or SBRS-… shares, one per line)'}
-          value={secretText}
-          onChange={(e) => setSecretText(e.target.value)}
-          required
-          disabled={busy}
-        />
-      </div>
-      <div className="ks-inline-row">
-        <input
-          id={ids.pw}
-          className="form-input ks-input"
-          type="password"
-          autoComplete="current-password"
-          placeholder="Current account password"
-          aria-label="Current account password"
-          value={password}
-          onChange={(e) => setPassword(e.target.value)}
-          required
-          disabled={busy}
-        />
-        <button type="submit" className="btn btn-primary btn-sm" disabled={busy || !password || !secretText.trim()}>
-          <LifeBuoy size={14} aria-hidden="true" />
-          <span>{busy ? 'Recovering…' : 'Recover vault'}</span>
-        </button>
-      </div>
-    </form>
   );
 };
 
@@ -363,20 +269,21 @@ const ManageKeys: React.FC = () => {
 };
 
 export const KeySecurityPanel: React.FC = () => {
-  const { user, isVaultUnlocked, vaultLockReason } = useAuth();
-  if (!user) return null;
+  const { user, isVaultUnlocked } = useAuth();
+  // Recovery while locked lives in VaultLockScreen; this panel is for managing an open vault.
+  if (!user || !isVaultUnlocked) return null;
   return (
-    <details className="key-security-panel" open={!isVaultUnlocked && vaultLockReason === 'password_mismatch'}>
+    <details className="key-security-panel">
       <summary>
         <span className="ks-summary-icon" aria-hidden="true">
           <KeyRound size={15} />
         </span>
-        <span className="ks-summary-label">
-          {isVaultUnlocked ? 'Key security & recovery' : 'Forgot the password your vault was created with? Recover with your kit'}
-        </span>
+        <span className="ks-summary-label">Security &amp; recovery</span>
         <ChevronDown size={16} aria-hidden="true" className="ks-summary-chevron" />
       </summary>
-      <div className="key-security-body">{isVaultUnlocked ? <ManageKeys /> : <RecoverVaultForm />}</div>
+      <div className="key-security-body">
+        <ManageKeys />
+      </div>
     </details>
   );
 };

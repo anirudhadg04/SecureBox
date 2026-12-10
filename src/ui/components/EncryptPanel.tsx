@@ -9,6 +9,7 @@ import { Banner } from './common/Banner';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../../services/api';
 import { SendDecryptionKeyModal } from './SendDecryptionKeyModal';
+import { UnlockVaultDialog } from './VaultLockScreen';
 import { CHUNKED_THRESHOLD_BYTES, encryptFileChunked } from '../../core/envelope/chunkedEnvelope';
 
 interface EncryptPanelProps {
@@ -183,10 +184,14 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
     URL.revokeObjectURL(url);
   };
 
+  const [unlockPromptOpen, setUnlockPromptOpen] = useState(false);
+
+  const saveAfterUnlockRef = React.useRef<(() => void) | null>(null);
   const handleSaveToVault = async () => {
     if (!encryptedSbox || !user || savedToVault || savingToVault) return;
     if (!masterKek) {
-      alert('Your vault keys are locked after a page reload. Please open My Vault and unlock with your password first.');
+      // Ask for the password right here; saving continues once the vault is open.
+      setUnlockPromptOpen(true);
       return;
     }
     setSavingToVault(true);
@@ -232,6 +237,8 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
     setSavingToVault(false);
     setShowSendKeyModal(false);
   };
+
+  saveAfterUnlockRef.current = () => void handleSaveToVault();
 
   return (
     <div className="panel-card">
@@ -524,6 +531,17 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
             </button>
           </div>
         </div>
+      )}
+
+      {unlockPromptOpen && (
+        <UnlockVaultDialog
+          onClose={() => setUnlockPromptOpen(false)}
+          onUnlocked={() => {
+            setUnlockPromptOpen(false);
+            // masterKek arrives on the next render; retry the save then.
+            setTimeout(() => saveAfterUnlockRef.current?.(), 0);
+          }}
+        />
       )}
 
       {showSendKeyModal && (

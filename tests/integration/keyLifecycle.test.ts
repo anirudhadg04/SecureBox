@@ -8,7 +8,7 @@ import { startBrowserHarness, BrowserHarness, realFetch } from '../helpers/brows
 import { getDatabase } from '../../server/db';
 import { resetRateLimitStore } from '../../server/middleware';
 import { api, ApiError } from '../../src/services/api';
-import { shareContextInfo } from '../../src/ui/context/AuthContext';
+import { shareContextInfo, VaultUnlockError } from '../../src/ui/context/AuthContext';
 import { encryptDocument, decryptAnyBlob } from '../../src/core/crypto/service';
 import { encryptFileChunked } from '../../src/core/envelope/chunkedEnvelope';
 import { exportKeyToHex, parseKeyFromInput, bytesToHex } from '../../src/core/crypto/keyUtils';
@@ -252,6 +252,63 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     await h.waitFor(() => h.ctx().isVaultUnlocked);
     expect(h.ctx().vaultLockReason).toBeNull();
   }, 180_000);
+
+  it('sign-up issues a recovery code that opens the stored kit', async () => {
+    const erin = uniq('erin');
+    await h.mount();
+    await h.run((c) => c.register(erin, `${erin}@test.example`, PASSWORD));
+    await h.waitFor(() => h.ctx().isVaultUnlocked && h.ctx().pendingRecoveryKit !== null);
+    const kit = h.ctx().pendingRecoveryKit!;
+    expect(kit.mode).toBe('code');
+    const stored = await api.getRecoveryKit();
+    const secret = await parseRecoveryCode((kit as { code: string }).code);
+    expect((await openKekWithRecovery(stored!.wrappedKek, secret, h.ctx().user!.id)).length).toBe(32);
+
+    await h.run(async (c) => c.dismissPendingRecoveryKit());
+    expect(h.ctx().pendingRecoveryKit).toBeNull();
+  }, 60_000);
+
+  it('a mistyped password is reported as such, and Lock forgets the keys without signing out', async () => {
+    const finn = uniq('finn');
+    await h.mount();
+    await h.run((c) => c.register(finn, `${finn}@test.example`, PASSWORD));
+    await h.waitFor(() => h.ctx().isVaultUnlocked);
+
+    await h.run(async (c) => c.lockVault());
+    await h.waitFor(() => !h.ctx().isVaultUnlocked);
+    expect(h.ctx().user).not.toBeNull();
+    expect(h.ctx().sharingPrivateKey).toBeNull();
+    expect(h.ctx().vaultLockReason).toBe('not_unlocked');
+
+    const err = await h.run((c) => c.unlockVault('Wrong!Pass9')).catch((e) => e);
+    expect(err).toBeInstanceOf(VaultUnlockError);
+    expect(err.code).toBe('wrong_password');
+    // A typo must never send the user down the recovery path.
+    expect(h.ctx().vaultLockReason).toBe('not_unlocked');
+
+    await h.run((c) => c.unlockVault(PASSWORD));
+    await h.waitFor(() => h.ctx().isVaultUnlocked);
+  }, 60_000);
+
+  it('after a reset, the new password is recognised as correct but needing recovery', async () => {
+    const gail = uniq('gail');
+    await h.mount();
+    await h.run((c) => c.register(gail, `${gail}@test.example`, PASSWORD));
+    await h.waitFor(() => h.ctx().isVaultUnlocked);
+    await resetPassword(`${gail}@test.example`, NEW_PASSWORD);
+    await h.unmount();
+    h.cookieJar.clear();
+    await h.mount();
+    await h.run((c) => c.login(gail, NEW_PASSWORD));
+    await h.waitFor(() => h.ctx().vaultLockReason === 'password_mismatch');
+
+    const err = await h.run((c) => c.unlockVault(NEW_PASSWORD)).catch((e) => e);
+    expect(err).toBeInstanceOf(VaultUnlockError);
+    expect(err.code).toBe('password_mismatch');
+    // The old password still opens the vault itself, which is the way out when no kit exists.
+    await h.run((c) => c.unlockVault(PASSWORD));
+    await h.waitFor(() => h.ctx().isVaultUnlocked);
+  }, 60_000);
 
   it('M-of-N shares recover the vault, and the server refuses a partial re-key', async () => {
     const dave = uniq('dave');

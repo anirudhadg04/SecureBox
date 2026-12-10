@@ -8,7 +8,7 @@ import { describe, expect, it, beforeAll, afterAll, afterEach, vi } from 'vitest
 import React, { act } from 'react';
 import { createRoot, Root } from 'react-dom/client';
 import axe from 'axe-core';
-import { AuthProvider } from '../../src/ui/context/AuthContext';
+import { AuthProvider, useAuth } from '../../src/ui/context/AuthContext';
 import { EncryptPanel } from '../../src/ui/components/EncryptPanel';
 import { DecryptPanel } from '../../src/ui/components/DecryptPanel';
 import { VaultPanel } from '../../src/ui/components/VaultPanel';
@@ -16,6 +16,7 @@ import { ShareModal } from '../../src/ui/components/ShareModal';
 import { SendDecryptionKeyModal } from '../../src/ui/components/SendDecryptionKeyModal';
 import { AuthModal } from '../../src/ui/components/AuthModal';
 import { KeySecurityPanel } from '../../src/ui/components/KeySecurityPanel';
+import { RecoveryKitDisplay } from '../../src/ui/components/KeySecurityPanel';
 import type { VaultDocument } from '../../src/services/api';
 
 (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
@@ -40,7 +41,9 @@ const json = (body: unknown, status = 200) =>
   new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/json' } });
 
 /** Signed-in user, vault locked (cookie-restored session), with one document and one share each way. */
-function stubFetch(path: string): Response {
+function stubFetch(path: string, method = 'GET'): Response {
+  // No keypair yet: unlocking generates one and uploads it, so any password opens this test vault.
+  if (path === '/api/sharing/keypair' && method === 'POST') return json({ ok: true });
   if (path === '/api/auth/me') return json({ user, csrfToken: 'csrf' });
   if (path === '/api/documents') return json({ documents: [doc], usageBytes: 2048, quotaBytes: 104857600 });
   if (path === '/api/sharing/shared-with-me')
@@ -86,9 +89,10 @@ describe('Stage 4: accessibility of core panels (axe-core, WCAG 2.1 A/AA)', () =
   const realFetch = globalThis.fetch;
 
   beforeAll(() => {
-    globalThis.fetch = vi.fn(async (input: RequestInfo | URL) => {
+    globalThis.fetch = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url;
-      return stubFetch(new URL(url, 'http://localhost').pathname);
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase();
+      return stubFetch(new URL(url, 'http://localhost').pathname, method);
     }) as typeof fetch;
   });
 
@@ -101,24 +105,39 @@ describe('Stage 4: accessibility of core panels (axe-core, WCAG 2.1 A/AA)', () =
     container?.remove();
   });
 
-  async function render(element: React.ReactElement, settleMs = 50): Promise<HTMLElement> {
+  async function render(element: React.ReactElement, ready: (el: HTMLElement) => boolean = () => true): Promise<HTMLElement> {
     container = document.createElement('main'); // panels live inside the app's <main> landmark
     document.body.appendChild(container);
     root = createRoot(container);
     await act(async () => {
       root.render(React.createElement(AuthProvider, null, element));
     });
-    await act(async () => {
-      await new Promise((r) => setTimeout(r, settleMs));
-    });
+    const deadline = Date.now() + 8000;
+    do {
+      await act(async () => {
+        await new Promise((r) => setTimeout(r, 50));
+      });
+    } while (!ready(container) && Date.now() < deadline);
     return container;
   }
+
+  /** Unlocks the vault as soon as the signed-in session is restored, then renders `children`. */
+  const Unlocked: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+    const { user, isVaultUnlocked, unlockVault } = useAuth();
+    React.useEffect(() => {
+      if (user && !isVaultUnlocked) unlockVault('a11y-password').catch(() => {});
+    }, [user?.id]);
+    return React.createElement(React.Fragment, null, children);
+  };
+  const unlocked = (child: React.ReactElement) => React.createElement(Unlocked, null, child);
 
   it.each([
     ['EncryptPanel', () => React.createElement(EncryptPanel)],
     ['DecryptPanel', () => React.createElement(DecryptPanel)],
-    ['VaultPanel', () => React.createElement(VaultPanel)],
-    ['KeySecurityPanel', () => React.createElement(KeySecurityPanel)],
+    ['VaultPanel (locked)', () => React.createElement(VaultPanel)],
+    ['VaultPanel (unlocked)', () => unlocked(React.createElement(VaultPanel))],
+    ['KeySecurityPanel', () => unlocked(React.createElement(KeySecurityPanel))],
+    ['RecoveryKitDisplay', () => React.createElement(RecoveryKitDisplay, { kit: { mode: 'code', code: 'SBRC-TEST-CODE' }, onDone: () => {} })],
     ['ShareModal', () => React.createElement(ShareModal, { document: doc, onClose: () => {}, onShareCreated: () => {} })],
     [
       'SendDecryptionKeyModal',
@@ -132,12 +151,22 @@ describe('Stage 4: accessibility of core panels (axe-core, WCAG 2.1 A/AA)', () =
     ],
     ['AuthModal', () => React.createElement(AuthModal, { onClose: () => {} })],
   ])('%s has no axe violations', async (name, make) => {
-    const el = await render(make());
+    const readiness: Record<string, (el: HTMLElement) => boolean> = {
+      'VaultPanel (locked)': (el) => Boolean(el.querySelector('input[type="password"]')),
+      'VaultPanel (unlocked)': (el) => Boolean(el.textContent?.includes('quarterly-report') && el.querySelector('details.key-security-panel')),
+      KeySecurityPanel: (el) => Boolean(el.querySelector('details.key-security-panel')),
+    };
+    const el = await render(make(), readiness[name]);
     expect(el.children.length).toBeGreaterThan(0);
-    if (name === 'VaultPanel') {
-      // Make sure the populated state (document row, shares, unlock form, key panel) is what was audited.
-      expect(el.textContent).toContain('quarterly-report');
+    if (name === 'VaultPanel (locked)') {
+      // Locked: only the password prompt is shown; no document names, stats or key controls leak through.
       expect(el.querySelector('input[type="password"]')).toBeTruthy();
+      expect(el.textContent).not.toContain('quarterly-report');
+      expect(el.querySelector('details.key-security-panel')).toBeNull();
+    }
+    if (name === 'VaultPanel (unlocked)') {
+      // Make sure the populated state (document row, shares, key panel) is what was audited.
+      expect(el.textContent).toContain('quarterly-report');
       expect(el.querySelector('details.key-security-panel')).toBeTruthy();
     }
     expect(await axeViolations(el)).toEqual([]);

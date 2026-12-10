@@ -19,6 +19,7 @@ import { formatFileSize } from '../components/common/FileDropzone';
 import { Banner } from '../components/common/Banner';
 import { ShareModal } from './ShareModal';
 import { KeySecurityPanel } from './KeySecurityPanel';
+import { VaultLockScreen } from './VaultLockScreen';
 import { useAuth } from '../context/AuthContext';
 import {
   wrapOwnerKeyWithKek,
@@ -70,27 +71,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const [decryptingShareId, setDecryptingShareId] = useState<string | null>(null);
   const [revokingShareId, setRevokingShareId] = useState<string | null>(null);
 
-  const { user, masterKek, sessionEpoch, isVaultUnlocked, unlockVault, unwrapShareKey, vaultLockReason } = useAuth();
-  const [vaultPassword, setVaultPassword] = useState<string>('');
-  const [unlocking, setUnlocking] = useState<boolean>(false);
-
-  const handleUnlockVault = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!vaultPassword) return;
-    setUnlocking(true);
-    setError(null);
-    try {
-      await unlockVault(vaultPassword);
-      setVaultPassword('');
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to unlock vault keys.');
-    } finally {
-      setUnlocking(false);
-    }
-  };
+  const { user, masterKek, sessionEpoch, isVaultUnlocked, unwrapShareKey, lockVault } = useAuth();
 
   const loadData = async () => {
-    if (!user) {
+    if (!user || !isVaultUnlocked) {
       setDocuments([]);
       setSharedWithMe([]);
       setSharedByMe([]);
@@ -137,7 +121,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   };
 
   useEffect(() => {
-    if (!user) {
+    if (!user || !isVaultUnlocked) {
+      // Nothing about the vault is shown, or kept in memory, while it is locked.
       setDocuments([]);
       setSharedWithMe([]);
       setSharedByMe([]);
@@ -154,7 +139,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       setUnwrappedKeys({});
       setSharingDoc(null);
     };
-  }, [user?.id, sessionEpoch]);
+  }, [user?.id, sessionEpoch, isVaultUnlocked]);
 
   useEffect(() => {
     const handleSharesUpdated = () => {
@@ -318,6 +303,14 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
 
   const percentUsed = Math.min(100, Math.round((usageBytes / quotaBytes) * 100));
 
+  if (user && !isVaultUnlocked) {
+    return (
+      <div className="panel-card vault-container">
+        <VaultLockScreen />
+      </div>
+    );
+  }
+
   return (
     <div className="panel-card vault-container">
       <div className="panel-header" style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', flexWrap: 'wrap', gap: '16px' }}>
@@ -349,55 +342,15 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           <button type="button" className="btn btn-secondary btn-sm" onClick={loadData} disabled={loading} title="Refresh vault" aria-label="Refresh vault">
             <RefreshCw size={14} className={loading ? 'animate-spin' : ''} aria-hidden="true" />
           </button>
+          <button type="button" className="btn btn-secondary btn-sm" onClick={lockVault} title="Lock vault now" aria-label="Lock vault">
+            <Lock size={14} aria-hidden="true" />
+            <span>Lock</span>
+          </button>
         </div>
       </div>
 
       {error && <Banner variant="error" title="Vault Notice">{error}</Banner>}
 
-      {user && !isVaultUnlocked && (
-        <form
-          onSubmit={handleUnlockVault}
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            flexWrap: 'wrap',
-            gap: '12px',
-            padding: '12px 16px',
-            marginBottom: '16px',
-            background: 'rgba(254, 243, 199, 0.7)',
-            borderRadius: 'var(--sb-radius-sm)',
-            border: '1px solid #f59e0b',
-            fontSize: '0.85rem',
-          }}
-        >
-          <span id="vault-unlock-help">
-            <strong>Vault Keys Locked:</strong>{' '}
-            {vaultLockReason === 'password_mismatch'
-              ? 'Your password could not unlock the vault keys. If it was reset, use your recovery kit below.'
-              : 'Enter your account password to unlock your zero-knowledge private keys for this session.'}
-          </span>
-          <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
-            <input
-              type="password"
-              value={vaultPassword}
-              onChange={(e) => setVaultPassword(e.target.value)}
-              placeholder="Account password"
-              aria-label="Account password"
-              aria-describedby="vault-unlock-help"
-              autoComplete="current-password"
-              className="input"
-              style={{ padding: '6px 10px', minWidth: '180px' }}
-              disabled={unlocking}
-            />
-            <button type="submit" className="btn btn-primary btn-sm" disabled={unlocking || !vaultPassword}>
-              {unlocking ? 'Unlocking...' : 'Unlock Vault'}
-            </button>
-          </div>
-        </form>
-      )}
-
-      <KeySecurityPanel />
 
       {collaboratorFilter && (
         <div
@@ -821,6 +774,10 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
           )}
         </div>
       )}
+
+      <div style={{ marginTop: '24px' }}>
+        <KeySecurityPanel />
+      </div>
 
       {sharingDoc && (
         <ShareModal
