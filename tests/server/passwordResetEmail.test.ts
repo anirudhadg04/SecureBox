@@ -93,6 +93,7 @@ describe('Password reset email', () => {
       expect(res.status).toBe(200);
     }
     await flush();
-    expect(outbox).toHaveLength(3);
+    // Only this account's mail: a previous test's fire-and-forget email can still land in the outbox.
+    expect(outbox.filter((m) => m.to === email)).toHaveLength(3);
   });
 });

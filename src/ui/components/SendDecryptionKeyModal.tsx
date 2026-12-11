@@ -45,6 +45,8 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [success, setSuccess] = useState<boolean>(false);
+  // Set when this send uploaded the file (send-only, so it expires with the share).
+  const [uploadedForSharing, setUploadedForSharing] = useState<boolean>(false);
   const dialogRef = useModalA11y<HTMLDivElement>(onClose);
 
   // Look up recipient by username (verifying backend identity and public key)
@@ -96,6 +98,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
         });
 
         activeDocId = uploadRes.id;
+        setUploadedForSharing(true);
         onDocUploadedForSharing?.(uploadRes.id);
       }
 
@@ -153,7 +156,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
             <Banner variant="success" title="Decryption Key Delivered">
               The 256-bit AES key for <strong>{documentName}</strong> was wrapped specifically for{' '}
               <strong>@{confirmedRecipient?.username}</strong>. Only their private key can decrypt it.
-              {!docId && ' They can download it for 7 days; after that the encrypted copy is deleted from the server.'}
+              {uploadedForSharing && ' They can download it for 7 days; after that the encrypted copy is deleted from the server.'}
             </Banner>
             <div style={{ marginTop: '20px', textAlign: 'right' }}>
               <button type="button" className="btn btn-primary" onClick={onClose}>

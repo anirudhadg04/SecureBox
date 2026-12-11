@@ -370,29 +370,31 @@ authRouter.post('/forgot-password', authLimiter, async (req: AuthenticatedReques
   if (user) {
     const now = Date.now();
 
-    // Per-account throttle so the endpoint can't be used to flood someone's inbox from many IPs.
-    const recent = await db
-      .prepare(`SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ? AND created_at > ?`)
-      .get(user.id, now - RESET_THROTTLE_WINDOW_MS) as { n: number };
-    if (recent.n >= RESET_THROTTLE_MAX) {
-      audit(req, { userId: user.id, action: 'auth.password_reset_request', resourceType: 'user', resourceId: user.id, status: 'failure', details: { reason: 'throttled' } });
-      res.json({ message: genericSuccess });
-      return;
-    }
-
     const rawResetToken = generateSecureToken();
     const tokenHash = hashToken(rawResetToken);
     const resetId = generateUuid();
     const expiresAt = now + RESET_TOKEN_TTL_MINUTES * 60 * 1000;
 
-    await db.transaction(async (db) => {
+    const issued = await db.transaction(async (db) => {
+      // Per-account throttle so the endpoint can't be used to flood someone's inbox from many IPs.
+      // Checked in the same transaction as the insert, so simultaneous requests cannot all pass.
+      const recent = (await db
+        .prepare(`SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ? AND created_at > ?`)
+        .get(user.id, now - RESET_THROTTLE_WINDOW_MS)) as { n: number };
+      if (recent.n >= RESET_THROTTLE_MAX) return false;
       // Only the newest link is valid: retire any earlier unused tokens for this account.
       await db.prepare(`UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0`).run(user.id);
       await db.prepare(`
         INSERT INTO password_resets (id, user_id, token_hash, expires_at, used, created_at)
         VALUES (?, ?, ?, ?, 0, ?)
       `).run(resetId, user.id, tokenHash, expiresAt, now);
+      return true;
     });
+    if (!issued) {
+      audit(req, { userId: user.id, action: 'auth.password_reset_request', resourceType: 'user', resourceId: user.id, status: 'failure', details: { reason: 'throttled' } });
+      res.json({ message: genericSuccess });
+      return;
+    }
 
     audit(req, { userId: user.id, action: 'auth.password_reset_request', resourceType: 'user', resourceId: user.id, status: 'success' });
 

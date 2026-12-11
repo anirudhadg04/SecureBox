@@ -15,12 +15,9 @@ COPY tests ./tests
 RUN npm run build
 
 # --- Stage 2: Production-only dependencies ---
+# No compiler needed: the database driver (@libsql/client) ships prebuilt Linux binaries.
 FROM node:22-bookworm-slim AS prod-deps
 WORKDIR /app
-
-RUN apt-get update \
-  && apt-get install -y --no-install-recommends python3 make g++ \
-  && rm -rf /var/lib/apt/lists/*
 
 COPY package.json package-lock.json ./
 RUN npm ci --fetch-retries=5 --omit=dev && npm cache clean --force
