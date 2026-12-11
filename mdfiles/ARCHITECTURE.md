@@ -2,7 +2,7 @@
 
 ## 1. Architectural Overview
 
-SecureBox is a full-stack document protection vault and encrypted sharing platform built with a **React 18 + Vite** frontend, an **Express 5** API server, and a **SQLite (`better-sqlite3`)** persistence layer.
+SecureBox is a full-stack document protection vault and encrypted sharing platform built with a **React 18 + Vite** frontend, an **Express 5** API server, and a **SQLite / libSQL (`@libsql/client`)** persistence layer: a local SQLite file, or a hosted Turso database when deployed on Vercel.
 
 ```
 ┌─────────────────────────────────────────────────────────────────────────┐
@@ -40,8 +40,8 @@ SecureBox is a full-stack document protection vault and encrypted sharing platfo
 │           │                      │              └─────────┬──────────┘ │
 │           ▼                      ▼                        ▼            │
 │  ┌──────────────────────────────────────────────────────────────────┐  │
-│  │       SQLite (better-sqlite3, WAL mode, Foreign Keys ON)         │  │
-│  │       + Local Encrypted Blob Storage (data/)                     │  │
+│  │       SQLite / libSQL (local file in WAL mode, or Turso)         │  │
+│  │       + encrypted file chunks (document_chunks, 2 MiB rows)      │  │
 │  └──────────────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
@@ -63,11 +63,15 @@ SecureBox is a full-stack document protection vault and encrypted sharing platfo
 - **`src/ui/`**: React components (`EncryptPanel.tsx`, `DecryptPanel.tsx`, `VaultPanel.tsx`, `ShareModal.tsx`, `SendDecryptionKeyModal.tsx`, `AuthModal.tsx`) and `AuthContext.tsx`.
 
 ### Backend (`server/`)
-- **`server/index.ts`**: Express 5 app factory (`createApp`), security headers (`X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, conditional HSTS), `Cache-Control: no-store` on `/api`, JSON body limit (`50mb`), and static `dist/` serving in production.
-- **`server/db.ts`**: SQLite initialization (`WAL` mode, `foreign_keys = ON`) and 7-table schema.
+- **`server/app.ts`**: Express 5 app factory (`createApp`), security headers (CSP, `X-Content-Type-Options`, `X-Frame-Options`, `Referrer-Policy`, conditional HSTS), `Cache-Control: no-store` on `/api`, JSON body limit (`50mb`), the protected maintenance endpoint (`GET /api/cron/retention`), JSON 404s for unknown API routes, and static `dist/` serving in production (not on Vercel, whose CDN serves `dist/`).
+- **`server/index.ts`**: Starts the long-running server and the hourly cleanup sweeper; re-exports `createApp`.
+- **`api/index.ts`**: Vercel serverless entry; exports `createApp()` for every `/api/*` request (see `vercel.json`).
+- **`server/db.ts`**: Async database layer over `@libsql/client` (`DATABASE_URL`/`DATABASE_AUTH_TOKEN`, else a local file at `DATABASE_PATH`). Local files use WAL and `foreign_keys = ON` on a single connection; transactions are interactive libSQL transactions. Creates and migrates the schema on first use.
+- **`server/blobstore.ts`**: Stores encrypted `.sbox` bytes as 2 MiB rows in `document_chunks`; reads documents saved as files by older versions.
+- **`server/retention.ts`**: Soft delete, restore points, quota checks, share expiry, and `runMaintenance` (purges, expired shares, send-only files, unfinished uploads, expired sessions and rate-limit counters).
 - **`server/crypto.ts`**: Server-side PBKDF2-SHA512 password hashing (600,000 iterations), random token generation, and SHA-256 token hashing.
-- **`server/middleware.ts`**: `sessionMiddleware`, `requireAuth`, `requireCsrf`, and `authLimiter`.
-- **`server/routes/`**: Modular routers for `auth.ts`, `documents.ts`, and `sharing.ts`.
+- **`server/middleware.ts`**: `sessionMiddleware`, `requireAuth`, `requireCsrf`, and rate limiters (in memory, or in the `rate_limits` table on serverless).
+- **`server/routes/`**: Modular routers for `auth.ts`, `documents.ts`, `sharing.ts`, and `recovery.ts`.
 
 ---
 
@@ -101,20 +105,26 @@ SecureBox is a full-stack document protection vault and encrypted sharing platfo
 
 ## 4. Database Schema & API Surface
 
-### SQLite Tables (`server/db.ts`)
-1. `users`: Account identity, PBKDF2-SHA512 hash + salt, role, `storage_quota_bytes` (default 100 MiB).
+### Main Tables (`server/db.ts`)
+1. `users`: Account identity, PBKDF2-SHA512 hash + salt, role, `storage_quota_bytes` (default 25 MiB, `USER_STORAGE_QUOTA_BYTES`).
 2. `user_keypairs`: Per-user ECDH P-256 public JWK, private key material, and `key_version`.
 3. `sessions`: SHA-256 hashed 256-bit session tokens, `csrf_token`, expiration, IP, and User-Agent.
 4. `password_resets`: Single-use hashed reset tokens with expiry.
-5. `documents`: Document metadata, `storage_path`, `sha256_ciphertext`, and `wrapped_key_owner`.
-6. `document_shares`: Recipient-bound `wrapped_key_recipient`, `ephemeral_public_key_jwk`, `permission`, and `status` (`active`/`revoked`).
-7. `audit_logs`: Schema for security/access audit trail (currently awaiting Stage 2 instrumentation).
+5. `documents`: Document metadata, `storage_path` (`db:` for chunked storage), `sha256_ciphertext`, `wrapped_key_owner`, `share_only` (uploaded only to be sent), and soft-delete/archive columns.
+6. `document_shares`: Recipient-bound `wrapped_key_recipient`, `ephemeral_public_key_jwk`, `permission`, `status` (`active`/`revoked`/`expired`), and `expires_at` (7 days after creation).
+7. `audit_logs`: Security/access audit trail for auth, document, sharing and recovery actions.
+8. `document_chunks`: Encrypted file bytes, 2 MiB per row (`document_id`, `seq`).
+9. `pending_uploads`: Chunked uploads in progress (reserved size, next expected piece).
+10. `rate_limits`: Rate-limit counters shared across serverless instances.
+
+Also: `user_keypair_history`, `recovery_kits`, `vault_archives` (key rotation, recovery and restore points), and `server_secrets` (server-side secret for stable decoy sign-in parameters).
 
 ### REST Endpoints
 - **Auth (`/api/auth`)**: `POST /register`, `POST /login`, `POST /logout`, `GET /me`, `POST /forgot-password`, `POST /reset-password`
-- **Documents (`/api/documents`)**: `GET /`, `POST /`, `GET /:id/download`, `DELETE /:id`
+- **Documents (`/api/documents`)**: `GET /`, `POST /` (legacy JSON), `POST /upload` (single streaming request, self-hosted), chunked upload `POST /uploads` → `PUT /uploads/:id/chunks/:seq` → `POST /uploads/:id/complete`, chunked download `GET /:id/manifest` + `GET /:id/chunks/:seq`, `GET /:id/download`, `POST /:id/keep`, `PATCH /:id/wrapped-key`, `DELETE /:id`, `GET /deleted`, `POST /:id/restore`
 - **Sharing (`/api/sharing`)**: `GET /public-key/:username`, `POST /keypair`, `GET /keypair`, `POST /share`, `GET /shared-with-me`, `GET /shared-by-me`, `POST /revoke`
 - **Health**: `GET /api/health`
+- **Maintenance**: `GET /api/cron/retention` (requires `Authorization: Bearer $CRON_SECRET`)
 
 ---
 

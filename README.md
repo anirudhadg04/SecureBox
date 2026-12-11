@@ -43,7 +43,7 @@ SecureBox is a full-stack web application designed to give users cryptographic c
 - **`src/core/archive/`**: Multi-file packaging, path traversal sanitization, NTFS case-folding deduplication, per-file SHA-256 verification, and ZIP restoration.
 - **`src/core/hashing/`**: Canonical SHA-256 digest generation and comparison.
 - **`src/ui/`**: Glassmorphic React UI with `AuthContext` (`sessionEpoch`-based fail-closed teardown, `AbortController` cancellation, `401` auto-logout, sharing-key rotation, and vault recovery), plus `KeySecurityPanel` for managing keys and recovery kits.
-- **`server/`**: Express 5 backend (`index.ts`), `better-sqlite3` WAL database (`db.ts`), v2 credential checks (`credentials.ts`: browser-derived Argon2id `authKey`, stored as a PBKDF2-SHA512 hash in `crypto.ts`), CSRF/rate-limit middleware (`middleware.ts`), audit logging (`audit.ts`), and modular routes (`auth.ts`, `documents.ts`, `sharing.ts`, `recovery.ts`).
+- **`server/`**: Express 5 backend (`app.ts`, started by `index.ts` or by Vercel through `api/index.ts`), libSQL database layer for a local SQLite file or Turso (`db.ts`), encrypted chunk storage (`blobstore.ts`), retention and share expiry (`retention.ts`), v2 credential checks (`credentials.ts`: browser-derived Argon2id `authKey`, stored as a PBKDF2-SHA512 hash in `crypto.ts`), CSRF/rate-limit middleware (`middleware.ts`), audit logging (`audit.ts`), and modular routes (`auth.ts`, `documents.ts`, `sharing.ts`, `recovery.ts`).
 
 ---
 
