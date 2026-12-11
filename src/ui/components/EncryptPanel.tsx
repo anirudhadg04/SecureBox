@@ -1,4 +1,5 @@
 import React, { useState, useEffect } from 'react';
+import { createPortal } from 'react-dom';
 import { Lock, Download, Copy, Check, ShieldAlert, RotateCcw, X, File as FileIcon, HardDrive, Send } from 'lucide-react';
 import { encryptDocument } from '../../core/crypto/service';
 import { encryptArchive } from '../../core/archive/archiveService';
@@ -6,6 +7,7 @@ import { exportKeyBackup, exportKeyToHex } from '../../core/crypto/keyUtils';
 import { wrapOwnerKeyWithKek } from '../../core/crypto/sharingKeyUtils';
 import { FileDropzone, formatFileSize } from './common/FileDropzone';
 import { Banner } from './common/Banner';
+import { toast } from './common/Toast';
 import { useAuth } from '../context/AuthContext';
 import { api } from '../../services/api';
 import { SendDecryptionKeyModal } from './SendDecryptionKeyModal';
@@ -240,13 +242,28 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
 
   saveAfterUnlockRef.current = () => void handleSaveToVault();
 
+  useEffect(() => {
+    if (status !== 'success') return;
+    const count = encryptedSummary?.fileCount ?? 1;
+    toast({
+      variant: 'success',
+      title: 'Encryption complete',
+      message: `${count} ${count === 1 ? 'file' : 'files'} sealed with AES-256-GCM`,
+    });
+  }, [status]);
+
   return (
     <div className="panel-card">
-      <div className="panel-header">
-        <h2 className="panel-title">Encrypt documents</h2>
-        <p className="panel-subtitle">
-          Encrypt single files or collections into an authenticated <code>.sbox</code> container using AES-256-GCM.
-        </p>
+      <div className="panel-header has-icon">
+        <span className="panel-icon" aria-hidden="true">
+          <Lock size={22} />
+        </span>
+        <div>
+          <h2 className="panel-title">Encrypt documents</h2>
+          <p className="panel-subtitle">
+            Encrypt single files or collections into an authenticated <code>.sbox</code> container using AES-256-GCM.
+          </p>
+        </div>
       </div>
 
       {status === 'error' && (
@@ -533,7 +550,7 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
         </div>
       )}
 
-      {unlockPromptOpen && (
+      {unlockPromptOpen && createPortal(
         <UnlockVaultDialog
           onClose={() => setUnlockPromptOpen(false)}
           onUnlocked={() => {
@@ -541,10 +558,11 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
             // masterKek arrives on the next render; retry the save then.
             setTimeout(() => saveAfterUnlockRef.current?.(), 0);
           }}
-        />
+        />,
+        document.body
       )}
 
-      {showSendKeyModal && (
+      {showSendKeyModal && createPortal(
         <SendDecryptionKeyModal
           documentName={downloadFilename.replace(/\.sbox$/i, '') || 'Document'}
           keyHex={keyHex}
@@ -561,7 +579,8 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
           onShareCreated={() => {
             window.dispatchEvent(new CustomEvent('securebox:shares-updated'));
           }}
-        />
+        />,
+        document.body
       )}
     </div>
   );
