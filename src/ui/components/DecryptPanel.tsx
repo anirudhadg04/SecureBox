@@ -4,6 +4,7 @@ import { decryptAnyBlob, DecryptAnyResult } from '../../core/crypto/service';
 import { parseKeyFromInput } from '../../core/crypto/keyUtils';
 import { FileDropzone, formatFileSize } from './common/FileDropzone';
 import { Banner } from './common/Banner';
+import { toast } from './common/Toast';
 import { useAuth } from '../context/AuthContext';
 
 interface DecryptPanelProps {
@@ -66,6 +67,11 @@ export const DecryptPanel: React.FC<DecryptPanelProps> = ({ searchFilter = '' })
       setDecryptedResult(result);
       setDownloadUrl(url);
       setStatus('success');
+      toast({
+        variant: 'success',
+        title: 'Decryption verified',
+        message: 'Integrity check passed. Your file is ready to download.',
+      });
     } catch (err) {
       setStatus('error');
       setErrorMessage(
@@ -88,11 +94,16 @@ export const DecryptPanel: React.FC<DecryptPanelProps> = ({ searchFilter = '' })
 
   return (
     <div className="panel-card">
-      <div className="panel-header">
-        <h2 className="panel-title">Decrypt documents</h2>
-        <p className="panel-subtitle">
-          Decrypt single files or multi-file archives locally with your 256-bit key.
-        </p>
+      <div className="panel-header has-icon">
+        <span className="panel-icon" aria-hidden="true">
+          <Unlock size={22} />
+        </span>
+        <div>
+          <h2 className="panel-title">Decrypt documents</h2>
+          <p className="panel-subtitle">
+            Decrypt single files or multi-file archives locally with your 256-bit key.
+          </p>
+        </div>
       </div>
 
       {status === 'error' && (

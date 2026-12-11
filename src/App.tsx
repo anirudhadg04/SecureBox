@@ -13,6 +13,8 @@ import {
   Users,
   X,
   Layers,
+  Sparkles,
+  ArrowRight,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { EncryptPanel } from './ui/components/EncryptPanel';
@@ -23,6 +25,9 @@ import { RecoveryKitModal } from './ui/components/RecoveryKitModal';
 import { AuthProvider, useAuth } from './ui/context/AuthContext';
 import { api, SharedDocumentItem, SharedByMeDocumentItem } from './services/api';
 import { Banner } from './ui/components/common/Banner';
+import { ToastViewport } from './ui/components/common/Toast';
+import { SessionPill } from './ui/components/common/SessionPill';
+import { PipelineCard } from './ui/components/common/PipelineCard';
 
 export type NavigationSection =
   | 'encrypt'
@@ -455,13 +460,19 @@ const AppContent: React.FC = () => {
                 </div>
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => handleOpenAuth('register')}>
+              <div className="guest-cta">
+                <span className="guest-cta-icon" aria-hidden="true">
+                  <Sparkles size={18} />
+                </span>
+                <div className="guest-cta-title">Unlock your vault</div>
+                <p className="guest-cta-text">Store encrypted files and share them with end-to-end keys.</p>
+                <button type="button" className="btn btn-primary btn-sm guest-cta-btn" onClick={() => handleOpenAuth('register')}>
                   <UserPlus size={14} aria-hidden="true" />
-                  <span>Register</span>
+                  <span>Create account</span>
+                  <ArrowRight size={14} aria-hidden="true" />
                 </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleOpenAuth('login')}>
-                  <span>Sign In</span>
+                <button type="button" className="guest-cta-link" onClick={() => handleOpenAuth('login')}>
+                  Already have one? <strong>Sign in</strong>
                 </button>
               </div>
             )}
@@ -518,36 +529,47 @@ const AppContent: React.FC = () => {
               )}
             </div>
 
-            {!user && (
-              <div className="topbar-actions">
-                <button type="button" className="btn btn-primary btn-sm" onClick={() => handleOpenAuth('register')}>
-                  <UserPlus size={14} aria-hidden="true" />
-                  <span>Register</span>
-                </button>
-                <button type="button" className="btn btn-secondary btn-sm" onClick={() => handleOpenAuth('login')}>
-                  <span>Sign In</span>
-                </button>
-              </div>
-            )}
+            <div className="topbar-actions">
+              <SessionPill signedIn={Boolean(user)} />
+            </div>
           </div>
 
           {showHero && (
             <div className="hero-row">
               <section className="hero-card" aria-labelledby="hero-title">
-                <svg className="hero-mountains" viewBox="0 0 800 300" preserveAspectRatio="none" aria-hidden="true">
+                <svg className="hero-mountains" viewBox="0 0 800 300" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
                   <defs>
                     <linearGradient id="sbMountainFar" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#8b7cff" stopOpacity="0.28" />
+                      <stop offset="0%" stopColor="#a497ff" stopOpacity="0.30" />
                       <stop offset="100%" stopColor="#2a2260" stopOpacity="0" />
                     </linearGradient>
+                    <linearGradient id="sbMountainMid" x1="0" y1="0" x2="1" y2="1">
+                      <stop offset="0%" stopColor="#7b6cf0" stopOpacity="0.30" />
+                      <stop offset="100%" stopColor="#1b1545" stopOpacity="0.05" />
+                    </linearGradient>
                     <linearGradient id="sbMountainNear" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#5b4bc4" stopOpacity="0.32" />
-                      <stop offset="100%" stopColor="#140f33" stopOpacity="0.1" />
+                      <stop offset="0%" stopColor="#3d3192" stopOpacity="0.55" />
+                      <stop offset="100%" stopColor="#140f33" stopOpacity="0.2" />
+                    </linearGradient>
+                    <radialGradient id="sbPeakGlow" cx="0.5" cy="0.5" r="0.5">
+                      <stop offset="0%" stopColor="#d9d0ff" stopOpacity="0.55" />
+                      <stop offset="100%" stopColor="#d9d0ff" stopOpacity="0" />
+                    </radialGradient>
+                    <linearGradient id="sbMist" x1="0" y1="0" x2="0" y2="1">
+                      <stop offset="0%" stopColor="#b9a8ff" stopOpacity="0" />
+                      <stop offset="100%" stopColor="#b9a8ff" stopOpacity="0.14" />
                     </linearGradient>
                   </defs>
-                  <path d="M0 230 L120 170 L210 200 L330 120 L420 170 L560 40 L650 110 L720 90 L800 130 L800 300 L0 300 Z" fill="url(#sbMountainFar)" />
-                  <path d="M0 270 L140 210 L260 245 L380 190 L500 235 L620 170 L720 220 L800 200 L800 300 L0 300 Z" fill="url(#sbMountainNear)" />
+                  <g transform="translate(0 34)">
+                  <ellipse cx="612" cy="40" rx="110" ry="46" fill="url(#sbPeakGlow)" />
+                  <path d="M0 210 C60 190 90 170 140 175 C190 180 220 150 270 140 C320 130 350 160 400 150 C450 140 480 90 530 70 C560 58 590 30 612 22 C640 40 660 70 690 80 C730 95 760 110 800 120 L800 300 L0 300 Z" fill="url(#sbMountainFar)" />
+                  <path d="M612 22 C600 50 585 75 560 98 C590 88 610 70 625 52 Z" fill="#e6e0ff" fillOpacity="0.1" />
+                  <path d="M0 250 C70 225 120 215 180 220 C240 225 280 190 340 185 C400 180 430 210 490 205 C550 200 600 160 660 165 C720 170 760 190 800 185 L800 300 L0 300 Z" fill="url(#sbMountainMid)" />
+                  <path d="M0 285 C90 260 170 262 250 270 C330 278 400 245 480 248 C560 251 640 272 720 262 C760 257 790 252 800 250 L800 300 L0 300 Z" fill="url(#sbMountainNear)" />
+                  <rect x="0" y="200" width="800" height="100" fill="url(#sbMist)" />
+                  </g>
                 </svg>
+                <div className="hero-stars" aria-hidden="true" />
 
                 <div className="hero-heading">
                   <span className="hero-accent" aria-hidden="true" />
@@ -721,6 +743,10 @@ const AppContent: React.FC = () => {
             )}
           </section>
 
+          {(activeSection === 'encrypt' || activeSection === 'decrypt') && (
+            <PipelineCard mode={activeSection} />
+          )}
+
           <footer className="app-footer-pill">
             <ShieldCheck size={16} aria-hidden="true" />
             <span>
@@ -731,6 +757,7 @@ const AppContent: React.FC = () => {
       </div>
 
       <RecoveryKitModal />
+      <ToastViewport />
 
       {/* Auth Modal */}
       {showAuthModal && (

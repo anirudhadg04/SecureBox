@@ -122,17 +122,26 @@ export const FileDropzone: React.FC<FileDropzoneProps> = ({
           aria-label={label}
         >
           <div className="dropzone-label">
-            <Upload size={28} aria-hidden="true" />
+            <span className="dropzone-orb" aria-hidden="true">
+              <Upload size={26} />
+            </span>
             <div>
               <strong>{label}</strong>
               <div style={{ fontSize: '0.8125rem', marginTop: '4px' }}>{hint}</div>
+            </div>
+            <div className="dropzone-chips" aria-hidden="true">
+              <span className="dropzone-chip">{accept ? accept.replace(/,/g, ' · ') : 'Any file type'}</span>
+              {multiple && <span className="dropzone-chip">Multiple files</span>}
+              <span className="dropzone-chip">Processed locally</span>
             </div>
           </div>
         </div>
       ) : (
         <div className="selected-file-badge" role="region" aria-label="Selected file details">
           <div className="selected-file-info">
-            <FileIcon size={24} aria-hidden="true" />
+            <span className="file-icon-chip" aria-hidden="true">
+              <FileIcon size={20} />
+            </span>
             <div>
               <div className="selected-file-name" title={selectedFile.name}>
                 {selectedFile.name}
