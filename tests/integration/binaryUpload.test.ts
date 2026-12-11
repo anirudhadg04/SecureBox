@@ -1,8 +1,6 @@
 import { describe, expect, it, beforeAll, afterAll } from 'vitest';
 import { registrationBody, v2Registration, vaultKek } from '../helpers/v2Auth';
 import type { Server } from 'http';
-import fs from 'fs';
-import path from 'path';
 import { createHash } from 'crypto';
 import { createApp } from '../../server';
 import { getDatabase } from '../../server/db';
@@ -56,10 +54,15 @@ describe('Stage 4: streaming binary uploads beyond the 50 MB JSON limit', () => 
     };
   }
 
-  const storageDir = () => process.env.VAULT_STORAGE_DIR || './data/vault_storage';
-  const partFiles = () => fs.readdirSync(storageDir()).filter((f) => f.endsWith('.part'));
-  const docCount = () =>
-    (getDatabase().prepare(`SELECT COUNT(*) AS n FROM documents WHERE owner_id = ?`).get(session.userId) as { n: number }).n;
+  // Chunks that belong to no document and no upload in progress: what a failed upload must not leave.
+  const orphanChunks = async () =>
+    (
+      (await getDatabase()
+        .prepare(`SELECT COUNT(*) AS n FROM document_chunks WHERE document_id NOT IN (SELECT id FROM documents) AND document_id NOT IN (SELECT id FROM pending_uploads)`)
+        .get()) as { n: number }
+    ).n;
+  const docCount = async () =>
+    ((await getDatabase().prepare(`SELECT COUNT(*) AS n FROM documents WHERE owner_id = ?`).get(session.userId)) as { n: number }).n;
 
   it('uploads, lists, downloads and decrypts a 60 MiB chunked document', async () => {
     const data = new Uint8Array(60 * MiB);
@@ -94,11 +97,11 @@ describe('Stage 4: streaming binary uploads beyond the 50 MB JSON limit', () => 
     const { plaintextBlob } = await decryptFileChunked(downloaded, ownerKey);
     const outHash = createHash('sha256').update(new Uint8Array(await plaintextBlob.arrayBuffer())).digest('hex');
     expect(outHash).toBe(createHash('sha256').update(data).digest('hex'));
-    expect(partFiles()).toEqual([]);
+    expect(await orphanChunks()).toBe(0);
   }, 120_000);
 
   it('stops at the storage quota mid-stream and leaves no partial file behind', async () => {
-    const before = docCount();
+    const before = await docCount();
     // 60 MiB already stored; quota is 100 MiB. Send 50 MiB with no Content-Length so only the stream meter can stop it.
     const big = new Uint8Array(50 * MiB);
     big.set(new TextEncoder().encode('SBOX'), 0);
@@ -118,8 +121,8 @@ describe('Stage 4: streaming binary uploads beyond the 50 MB JSON limit', () => 
     if (res instanceof Response) {
       expect(res.status).toBe(413);
     } // else: server closed the socket after replying, which also counts as a rejection
-    expect(docCount()).toBe(before);
-    expect(partFiles()).toEqual([]);
+    expect(await docCount()).toBe(before);
+    expect(await orphanChunks()).toBe(0);
   }, 60_000);
 
   it.each([
@@ -128,7 +131,7 @@ describe('Stage 4: streaming binary uploads beyond the 50 MB JSON limit', () => 
     ['unsupported format version', { 'X-SecureBox-Format-Version': '9' }, 400],
     ['missing CSRF token', { 'X-SecureBox-CSRF': '' }, 403],
   ])('rejects %s', async (_label, overrides, status) => {
-    const before = docCount();
+    const before = await docCount();
     const wrappedKeyOwner = await wrapOwnerKeyWithKek('ab'.repeat(32), session.kek, session.userId);
     const res = await fetch(`${baseUrl}/api/documents/upload`, {
       method: 'POST',
@@ -136,11 +139,11 @@ describe('Stage 4: streaming binary uploads beyond the 50 MB JSON limit', () => 
       body: new Blob([new TextEncoder().encode('SBOX\u0003payload') as BlobPart]),
     });
     expect(res.status).toBe(status);
-    expect(docCount()).toBe(before);
+    expect(await docCount()).toBe(before);
   });
 
   it('rejects a body that is not an .sbox artifact', async () => {
-    const before = docCount();
+    const before = await docCount();
     const wrappedKeyOwner = await wrapOwnerKeyWithKek('ab'.repeat(32), session.kek, session.userId);
     const res = await fetch(`${baseUrl}/api/documents/upload`, {
       method: 'POST',
@@ -149,8 +152,7 @@ describe('Stage 4: streaming binary uploads beyond the 50 MB JSON limit', () => 
     });
     expect(res.status).toBe(400);
     expect((await res.json()).error).toMatch(/not a SecureBox/);
-    expect(docCount()).toBe(before);
-    expect(partFiles()).toEqual([]);
-    expect(fs.readdirSync(storageDir()).some((f) => f.startsWith(path.basename('plain')))).toBe(false);
+    expect(await docCount()).toBe(before);
+    expect(await orphanChunks()).toBe(0);
   });
 });

@@ -78,16 +78,18 @@ describe('vault session store', () => {
   });
 
   it('expires after the idle timeout', async () => {
+    // Pin the clock before saving, so the stored timestamps and the checks share one time base.
     const t0 = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(t0);
     await saveVaultKek('u1', await newKek());
-    vi.spyOn(Date, 'now').mockReturnValue(t0 + VAULT_IDLE_TIMEOUT_MS + 1);
+    now.mockReturnValue(t0 + VAULT_IDLE_TIMEOUT_MS + 1);
     expect(await loadVaultKek('u1')).toBeNull();
   });
 
   it('activity extends the idle deadline but never past the absolute lifetime', async () => {
     const t0 = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(t0);
     await saveVaultKek('u1', await newKek());
-    const now = vi.spyOn(Date, 'now');
     // Active every 10 minutes for almost 12 hours: still usable.
     for (let t = t0; t < t0 + VAULT_MAX_LIFETIME_MS - 60_000; t += 10 * 60_000) {
       now.mockReturnValue(t);
@@ -147,10 +149,11 @@ describe('vault session store', () => {
 
   it('an idle lock keeps a still-valid key for other tabs but removes an expired one', async () => {
     const t0 = Date.now();
+    const now = vi.spyOn(Date, 'now').mockReturnValue(t0);
     await saveVaultKek('u1', await newKek());
     await clearVaultKekIfExpired();
     expect(await loadVaultKek('u1')).not.toBeNull();
-    vi.spyOn(Date, 'now').mockReturnValue(t0 + VAULT_IDLE_TIMEOUT_MS + 1);
+    now.mockReturnValue(t0 + VAULT_IDLE_TIMEOUT_MS + 1);
     await clearVaultKekIfExpired();
     vi.restoreAllMocks();
     expect(await loadVaultKek('u1')).toBeNull();

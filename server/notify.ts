@@ -1,5 +1,6 @@
-import { getDatabase } from './db';
-import { canSendMail, getAppBaseUrl, MailMessage, sendMail } from './mailer';
+import { getDatabase } from './db.js';
+import { canSendMail, getAppBaseUrl, MailMessage, sendMail } from './mailer.js';
+import { keepAlive } from './audit.js';
 
 /**
  * Best-effort security notifications. Never blocks or fails the request that triggered them, and
@@ -58,9 +59,12 @@ export function buildSecurityEmail(to: string, event: SecurityEvent, when = new 
 
 export function notifySecurityEvent(userId: string, event: SecurityEvent): void {
   if (!canSendMail()) return;
-  const row = getDatabase().prepare(`SELECT email FROM users WHERE id = ?`).get(userId) as { email: string } | undefined;
-  if (!row) return;
-  sendMail(buildSecurityEmail(row.email, event)).catch((err) => {
+  const send = (async () => {
+    const row = (await getDatabase().prepare(`SELECT email FROM users WHERE id = ?`).get(userId)) as { email: string } | undefined;
+    if (!row) return;
+    await sendMail(buildSecurityEmail(row.email, event));
+  })().catch((err) => {
     console.error(`[notify] could not send ${event} email:`, err instanceof Error ? err.message : err);
   });
+  keepAlive(send);
 }

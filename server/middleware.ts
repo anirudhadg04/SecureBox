@@ -1,6 +1,6 @@
 import { Request, Response, NextFunction } from 'express';
-import { getDatabase } from './db';
-import { hashToken } from './crypto';
+import { getDatabase } from './db.js';
+import { hashToken } from './crypto.js';
 
 export interface AuthenticatedUser {
   id: string;
@@ -19,7 +19,7 @@ export interface AuthenticatedRequest extends Request {
 const SESSION_COOKIE_NAME = 'sbox_session';
 const SESSION_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
 
-export function sessionMiddleware(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+export async function sessionMiddleware(req: AuthenticatedRequest, res: Response, next: NextFunction): Promise<void> {
   const token = req.cookies?.[SESSION_COOKIE_NAME];
   if (!token || typeof token !== 'string') {
     return next();
@@ -29,12 +29,12 @@ export function sessionMiddleware(req: AuthenticatedRequest, res: Response, next
   const db = getDatabase();
 
   const now = Date.now();
-  const row = db.prepare(`
+  const row = (await db.prepare(`
     SELECT s.id AS session_id, s.csrf_token, s.expires_at, u.id AS user_id, u.username, u.email, u.role, u.storage_quota_bytes
     FROM sessions s
     JOIN users u ON s.user_id = u.id
     WHERE s.session_token_hash = ? AND s.expires_at > ?
-  `).get(tokenHash, now) as {
+  `).get(tokenHash, now)) as {
     session_id: string;
     csrf_token: string;
     expires_at: number;
@@ -52,7 +52,7 @@ export function sessionMiddleware(req: AuthenticatedRequest, res: Response, next
   }
 
   // Update last active
-  db.prepare(`UPDATE sessions SET last_active_at = ? WHERE id = ?`).run(now, row.session_id);
+  await db.prepare(`UPDATE sessions SET last_active_at = ? WHERE id = ?`).run(now, row.session_id);
 
   req.user = {
     id: row.user_id,
@@ -140,30 +140,69 @@ export function resetRateLimitStore(): void {
 // unref() so the sweeper never keeps the process (or a test runner) alive.
 setInterval(() => sweepRateLimitStore(), RATE_LIMIT_SWEEP_INTERVAL_MS).unref();
 
+/**
+ * Serverless instances share no memory, so on Vercel (or with RATE_LIMIT_STORE=db) the counters
+ * live in the database; elsewhere the bounded in-memory map above is used.
+ */
+export function rateLimitBackend(): 'db' | 'memory' {
+  const configured = process.env.RATE_LIMIT_STORE;
+  if (configured === 'db' || configured === 'memory') return configured;
+  return process.env.VERCEL ? 'db' : 'memory';
+}
+
+/** Counts one hit in the shared table; returns the count in the current window. */
+async function hitDbCounter(key: string, windowMs: number, now: number): Promise<number> {
+  const row = (await getDatabase()
+    .prepare(`
+      INSERT INTO rate_limits (key, count, reset_at) VALUES (?, 1, ?)
+      ON CONFLICT(key) DO UPDATE SET
+        count = CASE WHEN rate_limits.reset_at <= ? THEN 1 ELSE rate_limits.count + 1 END,
+        reset_at = CASE WHEN rate_limits.reset_at <= ? THEN excluded.reset_at ELSE rate_limits.reset_at END
+      RETURNING count
+    `)
+    .get(key, now + windowMs, now, now)) as { count: number } | undefined;
+  return row?.count ?? 1;
+}
+
+function hitMemoryCounter(key: string, windowMs: number, now: number): number {
+  const record = rateLimitStore.get(key);
+  if (!record || now > record.resetTime) {
+    if (record) {
+      // Re-insert so Map order reflects recency for oldest-first eviction.
+      rateLimitStore.delete(key);
+    } else {
+      ensureRateLimitCapacity(now);
+    }
+    rateLimitStore.set(key, { count: 1, resetTime: now + windowMs });
+    return 1;
+  }
+  record.count++;
+  return record.count;
+}
+
 export function createRateLimiter(windowMs: number, maxRequests: number, message = 'Too many requests, please try again later.') {
-  return (req: Request, res: Response, next: NextFunction): void => {
+  return async (req: Request, res: Response, next: NextFunction): Promise<void> => {
     const ip = req.ip || req.socket.remoteAddress || 'unknown';
     const key = `${req.path}:${ip}`;
     const now = Date.now();
 
-    const record = rateLimitStore.get(key);
-    if (!record || now > record.resetTime) {
-      if (record) {
-        // Re-insert so Map order reflects recency for oldest-first eviction.
-        rateLimitStore.delete(key);
-      } else {
-        ensureRateLimitCapacity(now);
+    let count: number;
+    if (rateLimitBackend() === 'db') {
+      try {
+        count = await hitDbCounter(key, windowMs, now);
+      } catch (err) {
+        // Fail open on a storage hiccup rather than locking every user out; log it.
+        console.error('[SecureBox] Rate limit store unavailable:', err instanceof Error ? err.message : err);
+        count = 1;
       }
-      rateLimitStore.set(key, { count: 1, resetTime: now + windowMs });
-      return next();
+    } else {
+      count = hitMemoryCounter(key, windowMs, now);
     }
 
-    record.count++;
-    if (record.count > maxRequests) {
+    if (count > maxRequests) {
       res.status(429).json({ error: message });
       return;
     }
-
     next();
   };
 }

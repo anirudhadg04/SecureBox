@@ -48,7 +48,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const [sharedWithMe, setSharedWithMe] = useState<SharedDocumentItem[]>([]);
   const [sharedByMe, setSharedByMe] = useState<SharedByMeDocumentItem[]>([]);
   const [usageBytes, setUsageBytes] = useState<number>(0);
-  const [quotaBytes, setQuotaBytes] = useState<number>(104857600);
+  const [quotaBytes, setQuotaBytes] = useState<number>(25 * 1024 * 1024);
 
   const [loading, setLoading] = useState<boolean>(true);
   const [error, setError] = useState<string | null>(null);
@@ -721,6 +721,9 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                         <td style={{ padding: '12px' }}>{formatFileSize(item.ciphertext_size)}</td>
                         <td style={{ padding: '12px', color: 'var(--text-secondary)' }}>
                           {new Date(item.shared_at).toLocaleDateString()}
+                          {item.expires_at ? (
+                            <div style={{ fontSize: '0.75rem' }}>Available until {new Date(item.expires_at).toLocaleDateString()}</div>
+                          ) : null}
                         </td>
                         <td style={{ padding: '12px' }}>
                           {keyHex ? (
@@ -821,6 +824,9 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                       </td>
                       <td style={{ padding: '12px', color: 'var(--text-secondary)' }}>
                         {new Date(item.shared_at).toLocaleDateString()}
+                        {item.status === 'active' && item.expires_at ? (
+                          <div style={{ fontSize: '0.75rem' }}>Expires {new Date(item.expires_at).toLocaleDateString()}</div>
+                        ) : null}
                       </td>
                       <td style={{ padding: '12px', textAlign: 'right' }}>
                         {item.status === 'active' && (

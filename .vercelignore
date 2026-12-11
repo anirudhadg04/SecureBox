@@ -1,0 +1,13 @@
+# Keep local data, root-level artifacts and the Python/Docker deployment out of Vercel uploads.
+data/
+/*.db
+/*.pdf
+/*.png
+*.sbox
+__pycache__/
+main.py
+requirements.txt
+Dockerfile
+docker-compose.yml
+mdfiles/
+tests/

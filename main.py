@@ -47,6 +47,13 @@ load_dotenv(ROOT / ".env")
 
 IS_PRODUCTION = os.environ.get("NODE_ENV") == "production"
 
+# Content-Security-Policy for everything the gateway serves. Keep in sync with server/index.ts.
+# 'wasm-unsafe-eval' lets hash-wasm compile the password KDF; data:/blob: cover the inline favicon
+# and client-side download URLs. No inline or eval'd script is allowed.
+CONTENT_SECURITY_POLICY = (
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'"
+)
+
 # Headers that describe a single connection and must not be forwarded (RFC 9110 §7.6.1).
 HOP_BY_HOP = {
     "connection",
@@ -297,6 +304,7 @@ class SecurityHeaders:
                     (b"x-content-type-options", b"nosniff"),
                     (b"x-frame-options", b"DENY"),
                     (b"referrer-policy", b"strict-origin-when-cross-origin"),
+                    (b"content-security-policy", CONTENT_SECURITY_POLICY.encode("latin-1")),
                 ]
                 if IS_PRODUCTION:
                     extra.append((b"strict-transport-security", b"max-age=31536000; includeSubDomains"))

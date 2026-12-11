@@ -189,7 +189,7 @@ describe('Stage 3: real AuthContext + api.ts session teardown', () => {
     // The old session cookie is dead on the server, not just forgotten by the client.
     const replay = await realFetch(`${baseUrl}/api/documents`, { headers: { Cookie: `sbox_session=${sessionCookie}` } });
     expect(replay.status).toBe(401);
-    const row = getDatabase().prepare(`SELECT id FROM sessions WHERE session_token_hash = ?`).get(hashToken(sessionCookie));
+    const row = await getDatabase().prepare(`SELECT id FROM sessions WHERE session_token_hash = ?`).get(hashToken(sessionCookie));
     expect(row).toBeUndefined();
   });
 
@@ -225,7 +225,7 @@ describe('Stage 3: real AuthContext + api.ts session teardown', () => {
     const epochLoggedIn = ctx.sessionEpoch;
 
     // Server expires the session out from under the client.
-    getDatabase().prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
+    await getDatabase().prepare(`DELETE FROM sessions WHERE user_id = ?`).run(userId);
 
     await act(async () => {
       await expect(api.listDocuments()).rejects.toThrow();

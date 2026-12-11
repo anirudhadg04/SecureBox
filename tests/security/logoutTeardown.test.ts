@@ -33,7 +33,7 @@ describe('Logout & Session Teardown Security Lifecycle', () => {
     const username = `${prefix}_${uniqueSuffix}`;
     const email = `${username}@test.com`;
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO users (id, username, email, password_hash, password_salt, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(userId, username, email, hash, salt, now, now);
@@ -43,7 +43,7 @@ describe('Logout & Session Teardown Security Lifecycle', () => {
     const csrfToken = generateSecureToken();
     const sessionId = `ses_${uniqueSuffix}`;
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO sessions (id, user_id, session_token_hash, csrf_token, expires_at, created_at, last_active_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(sessionId, userId, tokenHash, csrfToken, now + 86400000, now, now);
@@ -327,7 +327,7 @@ describe('Logout & Session Teardown Security Lifecycle', () => {
     const db = getDatabase();
 
     // Verify session exists in DB before logout
-    const countBefore = db.prepare(`SELECT COUNT(*) as count FROM sessions WHERE id = ?`).get(sessionData.sessionId) as { count: number };
+    const countBefore = await db.prepare(`SELECT COUNT(*) as count FROM sessions WHERE id = ?`).get(sessionData.sessionId) as { count: number };
     expect(countBefore.count).toBe(1);
 
     // Perform logout request with valid session & CSRF
@@ -344,7 +344,7 @@ describe('Logout & Session Teardown Security Lifecycle', () => {
     expect(logoutJson.message).toBe('Logged out successfully.');
 
     // Verify session deleted from DB
-    const countAfter = db.prepare(`SELECT COUNT(*) as count FROM sessions WHERE id = ?`).get(sessionData.sessionId) as { count: number };
+    const countAfter = await db.prepare(`SELECT COUNT(*) as count FROM sessions WHERE id = ?`).get(sessionData.sessionId) as { count: number };
     expect(countAfter.count).toBe(0);
 
     // Sub-case B: Fail-closed client teardown when server logout fails (e.g., network error or 500)

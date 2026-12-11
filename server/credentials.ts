@@ -8,8 +8,8 @@
  * sign-in upgrades them; nothing else accepts a raw password.
  */
 import crypto from 'crypto';
-import { getDatabase } from './db';
-import { isValidKekEnvelopePayload, verifyPassword } from './crypto';
+import { getDatabase } from './db.js';
+import { isValidKekEnvelopePayload, verifyPassword } from './crypto.js';
 
 export interface Argon2Params {
   algorithm: 'argon2id';
@@ -81,7 +81,7 @@ export async function verifyCredential(row: CredentialRow | undefined, body: unk
 }
 
 export async function verifyUserCredential(userId: string, body: unknown): Promise<boolean> {
-  const row = getDatabase().prepare(`SELECT password_hash, password_salt, auth_kdf FROM users WHERE id = ?`).get(userId) as
+  const row = (await getDatabase().prepare(`SELECT password_hash, password_salt, auth_kdf FROM users WHERE id = ?`).get(userId)) as
     | CredentialRow
     | undefined;
   return verifyCredential(row, body);
@@ -99,21 +99,21 @@ export function keyParamsFor(row: { auth_kdf: string | null; vault_key_wrap: str
   };
 }
 
-export function getKeyParams(userId: string): KeyParams {
-  const row = getDatabase().prepare(`SELECT auth_kdf, vault_key_wrap FROM users WHERE id = ?`).get(userId) as
+export async function getKeyParams(userId: string): Promise<KeyParams> {
+  const row = (await getDatabase().prepare(`SELECT auth_kdf, vault_key_wrap FROM users WHERE id = ?`).get(userId)) as
     | { auth_kdf: string | null; vault_key_wrap: string | null }
     | undefined;
   return keyParamsFor(row ?? { auth_kdf: null, vault_key_wrap: null });
 }
 
 /** A per-installation secret, created once and kept in the database. */
-function serverSecret(name: string): Buffer {
+async function serverSecret(name: string): Promise<Buffer> {
   const db = getDatabase();
-  const row = db.prepare(`SELECT value FROM server_secrets WHERE name = ?`).get(name) as { value: string } | undefined;
+  const row = (await db.prepare(`SELECT value FROM server_secrets WHERE name = ?`).get(name)) as { value: string } | undefined;
   if (row) return Buffer.from(row.value, 'hex');
   const value = crypto.randomBytes(32).toString('hex');
-  db.prepare(`INSERT OR IGNORE INTO server_secrets (name, value) VALUES (?, ?)`).run(name, value);
-  const stored = db.prepare(`SELECT value FROM server_secrets WHERE name = ?`).get(name) as { value: string };
+  await db.prepare(`INSERT OR IGNORE INTO server_secrets (name, value) VALUES (?, ?)`).run(name, value);
+  const stored = (await db.prepare(`SELECT value FROM server_secrets WHERE name = ?`).get(name)) as { value: string };
   return Buffer.from(stored.value, 'hex');
 }
 
@@ -121,7 +121,7 @@ function serverSecret(name: string): Buffer {
  * Stable, plausible parameters for an identifier with no account, so pre-login does not reveal
  * which accounts exist: same shape as real ones, and the same salt every time it is asked.
  */
-export function decoyKdf(identifier: string): Argon2Params {
-  const salt = crypto.createHmac('sha256', serverSecret('prelogin-decoy')).update(identifier).digest().subarray(0, 16);
+export async function decoyKdf(identifier: string): Promise<Argon2Params> {
+  const salt = crypto.createHmac('sha256', await serverSecret('prelogin-decoy')).update(identifier).digest().subarray(0, 16);
   return { algorithm: 'argon2id', version: 2, ...DEFAULT_KDF_SHAPE, salt: salt.toString('base64') };
 }

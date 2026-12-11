@@ -229,20 +229,20 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     await h.waitFor(() => h.ctx().authState === 'authenticated' && h.ctx().vaultLockReason === 'password_mismatch');
     expect(h.ctx().isVaultUnlocked).toBe(false);
 
-    const wrappedBefore = (getDatabase().prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(docId) as { wrapped_key_owner: string }).wrapped_key_owner;
+    const wrappedBefore = (await getDatabase().prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(docId) as { wrapped_key_owner: string }).wrapped_key_owner;
     const secret = await parseRecoveryCode(oldCode);
     await expect(h.run((c) => c.recoverVault('wrong-password', secret.slice()))).rejects.toThrow(/Incorrect account password/);
     const otherSecret = crypto.getRandomValues(new Uint8Array(20));
     await expect(h.run((c) => c.recoverVault(NEW_PASSWORD, otherSecret))).rejects.toThrow(/do not match/);
     // Failed attempts changed nothing.
-    expect((getDatabase().prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(docId) as { wrapped_key_owner: string }).wrapped_key_owner).toBe(wrappedBefore);
+    expect((await getDatabase().prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(docId) as { wrapped_key_owner: string }).wrapped_key_owner).toBe(wrappedBefore);
 
     const result = await h.run((c) => c.recoverVault(NEW_PASSWORD, secret.slice()));
     expect(result.documents).toBe(1);
     // The code restored the vault key itself; it is re-sealed under the new password, nothing else changes.
     expect(result.newKit).toBeNull();
     await h.waitFor(() => h.ctx().isVaultUnlocked);
-    expect((getDatabase().prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(docId) as { wrapped_key_owner: string }).wrapped_key_owner).toBe(wrappedBefore);
+    expect((await getDatabase().prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(docId) as { wrapped_key_owner: string }).wrapped_key_owner).toBe(wrappedBefore);
 
     // Everything opens with the vault key.
     const { documents } = await api.listDocuments();
@@ -299,7 +299,7 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     expect(await api.getRecoveryKit()).toMatchObject({ kind: 'code', createdAt: first!.createdAt });
 
     // An abandoned unconfirmed kit (older than the pending window) may be replaced.
-    getDatabase().prepare(`UPDATE recovery_kits SET created_at = ? WHERE wrapped_kek = ?`).run(Date.now() - 11 * 60 * 1000, first!.wrappedKek);
+    await getDatabase().prepare(`UPDATE recovery_kits SET created_at = ? WHERE wrapped_kek = ?`).run(Date.now() - 11 * 60 * 1000, first!.wrappedKek);
     const replacement = (await api.getRecoveryKit())!;
     expect(await api.saveRecoveryKit({ wrappedKek: replacement.wrappedKek, kind: 'code' }, { ifAbsent: true })).toBe(true);
 
@@ -466,7 +466,7 @@ describe('Stage 4: key rotation and recovery (real AuthContext + live server)', 
     expect((await api.listDocuments()).documents).toHaveLength(0);
     expect((await api.listSharedWithMe()).shares).toHaveLength(0);
     // Bob's own document is untouched, and he can share to Ivan's new key.
-    expect(getDatabase().prepare(`SELECT 1 FROM documents WHERE id = ?`).get(incoming.documentId)).toBeTruthy();
+    expect(await getDatabase().prepare(`SELECT 1 FROM documents WHERE id = ?`).get(incoming.documentId)).toBeTruthy();
     const again = await bob.shareNewDocument(ivan, 'for ivan after reset');
     expect(again.status).toBe(201);
     expect(await openShared(again.documentId)).toBe('for ivan after reset');

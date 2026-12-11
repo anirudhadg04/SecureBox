@@ -63,13 +63,19 @@ export interface SharedDocumentItem {
   mime_type: string;
   format_version: number;
   file_count: number;
+  /** When the recipient loses access (null: shares made before expiry existed never expire). */
+  expires_at?: number | null;
 }
 
 export interface SharedByMeDocumentItem {
   share_id: string;
   document_id: string;
+  /** 'active' | 'revoked' | 'expired' */
   status: string;
   permission: string;
+  expires_at?: number | null;
+  /** 1 when the file was uploaded only to send it (deleted from the server once shares expire). */
+  share_only?: number;
   shared_at: number;
   recipient_username: string;
   document_name: string;
@@ -105,6 +111,22 @@ export interface BinaryUploadMeta {
   fileCount: number;
   mimeType?: string;
   wrappedKeyOwner: string;
+  /** 'share': uploaded only to send; kept out of the vault and removed when its shares expire. */
+  purpose?: 'vault' | 'share';
+}
+
+/** Retries a request that failed on the network or with a server error (not 4xx). */
+async function withRetry<T>(fn: () => Promise<T>, attempts = 3): Promise<T> {
+  for (let i = 1; ; i++) {
+    try {
+      return await fn();
+    } catch (err) {
+      const status = err instanceof ApiError ? err.status : 0;
+      const retryable = (status === 0 || status >= 500) && (err as Error)?.message !== 'Request cancelled';
+      if (!retryable || i >= attempts) throw err;
+      await new Promise((r) => setTimeout(r, 400 * i));
+    }
+  }
 }
 
 /** Error carrying the HTTP status, so callers can distinguish "not found" from failures. */
@@ -113,13 +135,6 @@ export class ApiError extends Error {
     super(message);
     this.name = 'ApiError';
   }
-}
-
-function base64UrlEncodeUtf8(text: string): string {
-  const bytes = new TextEncoder().encode(text);
-  let bin = '';
-  for (const b of bytes) bin += String.fromCharCode(b);
-  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 export class ApiService {
@@ -295,27 +310,63 @@ export class ApiService {
   }
 
   /**
-   * Streams an .sbox Blob to the server as a raw binary body (no base64, no 50 MB JSON cap).
-   * The server hashes the ciphertext itself while writing it to disk.
+   * Uploads an .sbox Blob in chunks (each request stays under serverless body limits, ~4.5 MB).
+   * The server checks the order and size of every chunk and hashes the ciphertext itself.
    */
-  async uploadDocumentBinary(sbox: Blob, meta: BinaryUploadMeta): Promise<{ id: string; name: string; ciphertextSize: number }> {
-    return this.request('/api/documents/upload', {
-      method: 'POST',
-      body: sbox,
-      headers: {
-        'Content-Type': 'application/octet-stream',
-        'X-SecureBox-Name': encodeURIComponent(meta.name),
-        'X-SecureBox-Wrapped-Key': base64UrlEncodeUtf8(meta.wrappedKeyOwner),
-        'X-SecureBox-Plaintext-Size': String(meta.plaintextSize),
-        'X-SecureBox-Format-Version': String(meta.formatVersion),
-        'X-SecureBox-File-Count': String(meta.fileCount),
-        'X-SecureBox-Mime': meta.mimeType || 'application/octet-stream',
-      },
-    });
+  async uploadDocumentBinary(
+    sbox: Blob,
+    meta: BinaryUploadMeta,
+    onProgress?: (sentBytes: number, totalBytes: number) => void
+  ): Promise<{ id: string; name: string; ciphertextSize: number }> {
+    const { uploadId, chunkSize, chunkCount } = await this.request<{ uploadId: string; chunkSize: number; chunkCount: number }>(
+      '/api/documents/uploads',
+      {
+        method: 'POST',
+        body: JSON.stringify({
+          name: meta.name,
+          wrappedKeyOwner: meta.wrappedKeyOwner,
+          plaintextSize: meta.plaintextSize,
+          formatVersion: meta.formatVersion,
+          fileCount: meta.fileCount,
+          mimeType: meta.mimeType || 'application/octet-stream',
+          purpose: meta.purpose ?? 'vault',
+          totalSize: sbox.size,
+        }),
+      }
+    );
+    for (let seq = 0; seq < chunkCount; seq++) {
+      const part = sbox.slice(seq * chunkSize, Math.min(sbox.size, (seq + 1) * chunkSize));
+      await withRetry(() =>
+        this.request(`/api/documents/uploads/${uploadId}/chunks/${seq}`, {
+          method: 'PUT',
+          body: part,
+          headers: { 'Content-Type': 'application/octet-stream' },
+        })
+      );
+      onProgress?.(Math.min(sbox.size, (seq + 1) * chunkSize), sbox.size);
+    }
+    return withRetry(() => this.request(`/api/documents/uploads/${uploadId}/complete`, { method: 'POST' }));
   }
 
-  async downloadDocumentBlob(docId: string): Promise<Blob> {
-    return this.request<Blob>(`/api/documents/${docId}/download`);
+  /** Downloads a document's .sbox in chunks and returns it as one Blob. */
+  async downloadDocumentBlob(docId: string, onProgress?: (receivedBytes: number, totalBytes: number) => void): Promise<Blob> {
+    const id = encodeURIComponent(docId);
+    const { size, chunkCount } = await this.request<{ size: number; chunkSize: number; chunkCount: number }>(`/api/documents/${id}/manifest`);
+    const parts: Blob[] = [];
+    let received = 0;
+    for (let seq = 0; seq < chunkCount; seq++) {
+      const part = await withRetry(() => this.request<Blob>(`/api/documents/${id}/chunks/${seq}`));
+      parts.push(part);
+      received += part.size;
+      onProgress?.(received, size);
+    }
+    if (received !== size) throw new ApiError('Download was incomplete. Please try again.', 0);
+    return new Blob(parts, { type: 'application/octet-stream' });
+  }
+
+  /** Moves a document that was uploaded only to be sent into the vault. */
+  async keepDocument(docId: string): Promise<void> {
+    await this.request(`/api/documents/${encodeURIComponent(docId)}/keep`, { method: 'POST' });
   }
 
   /** Moves the document to Recently deleted (restorable for 7 days). */

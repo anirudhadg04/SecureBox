@@ -15,9 +15,25 @@ import { kdfConfig, MIN_ARGON2 } from '../../src/core/crypto/passwordKdf';
 // Argon2id at the server-enforced minimum keeps the suite fast; production uses kdfConfig defaults.
 Object.assign(kdfConfig, MIN_ARGON2);
 
+// libSQL releases a database file only when its handle is garbage collected, so on Windows a
+// test file's own directory often cannot be removed when it finishes. Directories left by earlier
+// runs are unlocked by now: sweep those (older than an hour, so parallel workers are safe).
+for (const name of fs.readdirSync(os.tmpdir())) {
+  if (!name.startsWith('securebox-test-')) continue;
+  const old = path.join(os.tmpdir(), name);
+  try {
+    if (Date.now() - fs.statSync(old).mtimeMs > 60 * 60 * 1000) fs.rmSync(old, { recursive: true, force: true });
+  } catch {
+    // Still in use or already gone.
+  }
+}
+
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'securebox-test-'));
 process.env.DATABASE_PATH = path.join(dir, 'securebox.db');
 process.env.VAULT_STORAGE_DIR = path.join(dir, 'vault_storage');
+// The suite was written against a 100 MB per-account quota (e.g. a 60 MiB upload must fit);
+// the 25 MB production default is covered by its own test.
+process.env.USER_STORAGE_QUOTA_BYTES = String(100 * 1024 * 1024);
 
 afterAll(async () => {
   try {
@@ -26,5 +42,9 @@ afterAll(async () => {
   } catch {
     // Server code was never loaded by this file.
   }
-  fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  try {
+    fs.rmSync(dir, { recursive: true, force: true, maxRetries: 3 });
+  } catch {
+    // Locked until GC (see above); a later run removes it.
+  }
 });

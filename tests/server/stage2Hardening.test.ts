@@ -26,10 +26,10 @@ interface Session {
 
 type AuditRow = { action: string; status: string; resource_id: string | null; details: string | null; ip_address: string | null };
 
-function auditRowsFor(userId: string): AuditRow[] {
-  return getDatabase()
+async function auditRowsFor(userId: string): Promise<AuditRow[]> {
+  return (await getDatabase()
     .prepare(`SELECT action, status, resource_id, details, ip_address FROM audit_logs WHERE user_id = ? ORDER BY created_at, rowid`)
-    .all(userId) as AuditRow[];
+    .all(userId)) as AuditRow[];
 }
 
 describe('Stage 2: audit logging & backend hardening', () => {
@@ -141,7 +141,7 @@ describe('Stage 2: audit logging & backend hardening', () => {
     const out = await fetch(`${baseUrl}/api/auth/logout`, authed(owner, 'POST'));
     expect(out.status).toBe(200);
 
-    const ownerRows = auditRowsFor(owner.userId);
+    const ownerRows = await auditRowsFor(owner.userId);
     const actions = ownerRows.map((r) => `${r.action}:${r.status}`);
     expect(actions).toEqual([
       'auth.register:success',
@@ -158,7 +158,7 @@ describe('Stage 2: audit logging & backend hardening', () => {
     expect(JSON.parse(ownerRows[1].details!)).toEqual({ reason: 'bad_password' });
     expect(ownerRows.every((r) => r.ip_address)).toBe(true);
 
-    const recipientRows = auditRowsFor(recipient.userId);
+    const recipientRows = await auditRowsFor(recipient.userId);
     expect(recipientRows.map((r) => `${r.action}:${r.status}`)).toContain('document.delete:denied');
 
     // No secret material anywhere in the audit trail for these users
@@ -195,14 +195,14 @@ describe('Stage 2: audit logging & backend hardening', () => {
       });
       expect(reuse.status).toBe(400);
 
-      const rows = auditRowsFor(user.userId).map((r) => `${r.action}:${r.status}`);
+      const rows = (await auditRowsFor(user.userId)).map((r) => `${r.action}:${r.status}`);
       expect(rows).toEqual([
         'auth.register:success',
         'auth.password_reset_request:success',
         'auth.password_reset:success',
         'auth.password_reset:failure',
       ]);
-      expect(JSON.stringify(auditRowsFor(user.userId))).not.toContain(devResetToken);
+      expect(JSON.stringify(await auditRowsFor(user.userId))).not.toContain(devResetToken);
     } finally {
       if (prevFlag === undefined) delete process.env.SECUREBOX_DEV_RESET_PREVIEW;
       else process.env.SECUREBOX_DEV_RESET_PREVIEW = prevFlag;
@@ -263,9 +263,9 @@ describe('Stage 2: audit detail sanitization', () => {
     expect(out.long.length).toBeLessThanOrEqual(257);
   });
 
-  it('never throws when the audit insert fails', () => {
+  it('never throws when the audit insert fails', async () => {
     const brokenDb = { prepare: () => { throw new Error('db down'); } } as any;
-    expect(() => recordAuditLog(brokenDb, { action: 'x', status: 'success' })).not.toThrow();
+    await expect(recordAuditLog(brokenDb, { action: 'x', status: 'success' })).resolves.toBeUndefined();
   });
 });
 
