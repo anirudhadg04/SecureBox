@@ -1,24 +1,228 @@
-import Database from 'better-sqlite3';
+import { createClient, type Client, type InValue, type ResultSet, type Transaction } from '@libsql/client';
 import fs from 'fs';
 import path from 'path';
 
-let dbInstance: Database.Database | null = null;
+/**
+ * Database access over libSQL, one API for every deployment:
+ *  - local file (dev, tests, Docker):  DATABASE_URL=file:./data/securebox.db  (or DATABASE_PATH)
+ *  - Turso (Vercel, serverless):        DATABASE_URL=libsql://<db>.turso.io + DATABASE_AUTH_TOKEN
+ *
+ * The surface mirrors better-sqlite3 (`prepare(sql).get/all/run`, `exec`, `transaction`) but every
+ * call is async. A transaction callback receives its own `Db` and must use it for every statement
+ * inside the transaction (including helpers it calls), never the outer handle.
+ */
 
-export function getDatabase(customPath?: string): Database.Database {
-  if (dbInstance) return dbInstance;
+export type SqlArg = string | number | bigint | boolean | null | undefined | Uint8Array | ArrayBuffer;
 
-  const dbPath = customPath || process.env.DATABASE_PATH || './data/securebox.db';
-  const dbDir = path.dirname(dbPath);
-  if (!fs.existsSync(dbDir)) {
-    fs.mkdirSync(dbDir, { recursive: true });
+export interface RunResult {
+  changes: number;
+  lastInsertRowid: bigint | undefined;
+}
+
+export interface Statement {
+  // `any` on purpose: callers narrow rows with `as`, exactly as they did with better-sqlite3.
+  get(...args: SqlArg[]): Promise<any>;
+  all(...args: SqlArg[]): Promise<any[]>;
+  run(...args: SqlArg[]): Promise<RunResult>;
+}
+
+export interface Db {
+  prepare(sql: string): Statement;
+  exec(sql: string): Promise<void>;
+  transaction<T>(fn: (tx: Db) => Promise<T>): Promise<T>;
+  /** True for a local SQLite file or :memory:, false for a remote libSQL/Turso database. */
+  readonly isLocal: boolean;
+}
+
+type Executor = (sql: string, args: InValue[]) => Promise<ResultSet>;
+
+/** Realm-safe (a test DOM environment brings its own ArrayBuffer global). */
+const isArrayBuffer = (v: unknown): v is ArrayBuffer => Object.prototype.toString.call(v) === '[object ArrayBuffer]';
+
+function toArgs(args: SqlArg[]): InValue[] {
+  return args.map((a) => (a === undefined ? null : isArrayBuffer(a) ? new Uint8Array(a) : a)) as InValue[];
+}
+
+/** Plain objects (column name -> value), BLOBs as Buffer: what better-sqlite3 used to return. */
+function toRows(rs: ResultSet): Record<string, unknown>[] {
+  return rs.rows.map((row) => {
+    const out: Record<string, unknown> = {};
+    rs.columns.forEach((col, i) => {
+      const v = row[i];
+      out[col] = isArrayBuffer(v) ? Buffer.from(v) : v;
+    });
+    return out;
+  });
+}
+
+function makeStatement(exec: Executor, sql: string): Statement {
+  return {
+    async get(...args) {
+      return toRows(await exec(sql, toArgs(args)))[0];
+    },
+    async all(...args) {
+      return toRows(await exec(sql, toArgs(args)));
+    },
+    async run(...args) {
+      const rs = await exec(sql, toArgs(args));
+      return { changes: rs.rowsAffected, lastInsertRowid: rs.lastInsertRowid };
+    },
+  };
+}
+
+/**
+ * Serialises a local database while a transaction is open: the client's only connection belongs
+ * to the transaction until it settles, so other statements wait here instead of failing.
+ */
+class Gate {
+  private held: Promise<void> | null = null;
+
+  async wait(): Promise<void> {
+    while (this.held) await this.held;
   }
 
-  const db = new Database(dbPath);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
+  async acquire(): Promise<() => void> {
+    await this.wait();
+    let release!: () => void;
+    this.held = new Promise<void>((r) => (release = r));
+    return () => {
+      this.held = null;
+      release();
+    };
+  }
+}
 
-  initSchema(db);
-  dbInstance = db;
+class LibsqlDb implements Db {
+  private readonly gate = new Gate();
+  readonly isLocal: boolean;
+
+  constructor(private readonly client: Client, isLocal: boolean, private readonly ready: Promise<void> = Promise.resolve()) {
+    this.isLocal = isLocal;
+  }
+
+  private exec_: Executor = async (sql, args) => {
+    await this.ready;
+    if (this.isLocal) await this.gate.wait();
+    return this.client.execute({ sql, args });
+  };
+
+  prepare(sql: string): Statement {
+    return makeStatement(this.exec_, sql);
+  }
+
+  async exec(sql: string): Promise<void> {
+    await this.ready;
+    if (this.isLocal) await this.gate.wait();
+    await this.client.executeMultiple(sql);
+  }
+
+  async transaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
+    await this.ready;
+    return this.isLocal ? this.localTransaction(fn) : this.remoteTransaction(fn);
+  }
+
+  /**
+   * The local client has a single connection (so PRAGMAs such as foreign_keys stay in force), and
+   * an open transaction holds it. Other statements wait at the gate until it commits.
+   */
+  private async localTransaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
+    const release = await this.gate.acquire();
+    try {
+      return await this.remoteTransaction(fn);
+    } finally {
+      release();
+    }
+  }
+
+  /** Interactive transaction: a libSQL stream (Turso) or the borrowed local connection. */
+  private async remoteTransaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
+    const tx: Transaction = await this.client.transaction('write');
+    try {
+      const result = await fn(new TxDb((sql, args) => tx.execute({ sql, args }), false));
+      await tx.commit();
+      return result;
+    } catch (err) {
+      await tx.rollback().catch(() => {});
+      throw err;
+    } finally {
+      tx.close();
+    }
+  }
+
+  close(): void {
+    this.client.close();
+  }
+}
+
+/** The handle passed to a transaction callback. Nested transactions simply join the outer one. */
+class TxDb implements Db {
+  constructor(private readonly execute: Executor, readonly isLocal: boolean) {}
+
+  prepare(sql: string): Statement {
+    return makeStatement(this.execute, sql);
+  }
+
+  async exec(sql: string): Promise<void> {
+    for (const stmt of sql.split(';').map((s) => s.trim()).filter(Boolean)) await this.execute(stmt, []);
+  }
+
+  async transaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
+    return fn(this);
+  }
+}
+
+export interface DatabaseConfig {
+  url: string;
+  authToken?: string;
+}
+
+/** Resolves the database location from the environment. */
+export function databaseConfigFromEnv(): DatabaseConfig {
+  const url = process.env.DATABASE_URL || process.env.TURSO_DATABASE_URL;
+  const authToken = process.env.DATABASE_AUTH_TOKEN || process.env.TURSO_AUTH_TOKEN || undefined;
+  if (url) return { url, authToken };
+  if (process.env.VERCEL) {
+    throw new Error('DATABASE_URL (or TURSO_DATABASE_URL) must point at a Turso database on Vercel; local files do not persist there.');
+  }
+  return { url: `file:${process.env.DATABASE_PATH || './data/securebox.db'}` };
+}
+
+function isLocalUrl(url: string): boolean {
+  return url === ':memory:' || url.startsWith('file:');
+}
+
+/**
+ * Opens a database. Local files get WAL, foreign keys and a busy timeout. With `init` (the
+ * default) the schema is created/migrated before the first statement runs.
+ */
+export function createDatabase(config: DatabaseConfig | string, opts: { init?: boolean } = {}): Db & { close(): void } {
+  const cfg = typeof config === 'string' ? { url: config } : config;
+  const local = isLocalUrl(cfg.url);
+  if (local && cfg.url.startsWith('file:')) {
+    const dir = path.dirname(cfg.url.slice('file:'.length));
+    if (dir && !fs.existsSync(dir)) fs.mkdirSync(dir, { recursive: true });
+  }
+  // One local connection: keeps per-connection PRAGMAs, and SQLite allows one writer anyway.
+  const client = createClient({ url: cfg.url, authToken: cfg.authToken, ...(local ? { concurrency: 1, timeout: 5000 } : {}) });
+
+  const setup = async (): Promise<void> => {
+    if (local) {
+      if (cfg.url !== ':memory:') await client.execute('PRAGMA journal_mode = WAL');
+      await client.execute('PRAGMA foreign_keys = ON');
+    }
+    if (opts.init !== false) await initSchema(new LibsqlDb(client, local));
+  };
+  const ready = setup();
+  // Surfaced on first use; avoid an unhandled rejection in the meantime.
+  ready.catch(() => {});
+  return new LibsqlDb(client, local, ready);
+}
+
+let dbInstance: (Db & { close(): void }) | null = null;
+
+/** The process-wide database, opened (and its schema migrated) on first use. */
+export function getDatabase(): Db {
+  if (!dbInstance) dbInstance = createDatabase(databaseConfigFromEnv());
   return dbInstance;
 }
 
@@ -29,8 +233,8 @@ export function closeDatabase(): void {
   }
 }
 
-export function initSchema(db: Database.Database): void {
-  db.exec(`
+export async function initSchema(db: Db): Promise<void> {
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS users (
       id TEXT PRIMARY KEY,
       username TEXT UNIQUE NOT NULL COLLATE NOCASE,
@@ -153,26 +357,26 @@ export function initSchema(db: Database.Database): void {
     );
   `);
 
-  migrateAddColumn(db, 'document_shares', 'recipient_key_version', 'INTEGER NOT NULL DEFAULT 1');
+  await migrateAddColumn(db, 'document_shares', 'recipient_key_version', 'INTEGER NOT NULL DEFAULT 1');
   // v2 credentials: Argon2id parameters for the authKey (NULL = legacy raw-password account) and
   // the random vault key sealed under the browser-only passwordKey (NULL = legacy password-derived KEK).
-  migrateAddColumn(db, 'users', 'auth_kdf', 'TEXT');
-  migrateAddColumn(db, 'users', 'vault_key_wrap', 'TEXT');
-  db.exec(`CREATE TABLE IF NOT EXISTS server_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  await migrateAddColumn(db, 'users', 'auth_kdf', 'TEXT');
+  await migrateAddColumn(db, 'users', 'vault_key_wrap', 'TEXT');
+  await db.exec(`CREATE TABLE IF NOT EXISTS server_secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL)`);
 
   // A kit counts as protection only once the user confirms they stored the code. Kits that existed
   // before this column were created through an explicit, confirmed flow, so mark them confirmed.
-  if (migrateAddColumn(db, 'recovery_kits', 'confirmed_at', 'INTEGER')) {
-    db.exec(`UPDATE recovery_kits SET confirmed_at = created_at WHERE confirmed_at IS NULL`);
+  if (await migrateAddColumn(db, 'recovery_kits', 'confirmed_at', 'INTEGER')) {
+    await db.exec(`UPDATE recovery_kits SET confirmed_at = created_at WHERE confirmed_at IS NULL`);
   }
 
   // Retention: nothing destructive happens at once. A deleted document is hidden (deleted_at) and a
   // reset vault is moved into an archive (archive_id); key material an operation overwrites is
   // snapshotted in vault_archives. All of it can be restored for 7 days, then it is purged.
-  migrateAddColumn(db, 'documents', 'deleted_at', 'INTEGER');
-  migrateAddColumn(db, 'documents', 'archive_id', 'TEXT');
-  migrateAddColumn(db, 'document_shares', 'archive_id', 'TEXT');
-  db.exec(`
+  await migrateAddColumn(db, 'documents', 'deleted_at', 'INTEGER');
+  await migrateAddColumn(db, 'documents', 'archive_id', 'TEXT');
+  await migrateAddColumn(db, 'document_shares', 'archive_id', 'TEXT');
+  await db.exec(`
     CREATE TABLE IF NOT EXISTS vault_archives (
       id TEXT PRIMARY KEY,
       user_id TEXT NOT NULL,
@@ -189,13 +393,54 @@ export function initSchema(db: Database.Database): void {
     CREATE INDEX IF NOT EXISTS idx_documents_deleted ON documents(deleted_at);
     CREATE INDEX IF NOT EXISTS idx_shares_archive ON document_shares(archive_id);
   `);
+
+  // Serverless storage: encrypted .sbox bytes live in the database as fixed-size chunks (see
+  // ./blobstore), so nothing depends on a persistent local disk. storage_path = 'db:' marks them.
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS document_chunks (
+      document_id TEXT NOT NULL,
+      seq INTEGER NOT NULL,
+      data BLOB NOT NULL,
+      PRIMARY KEY (document_id, seq)
+    );
+
+    -- Chunked uploads in progress (one row per upload; chunks are keyed by the future document id).
+    CREATE TABLE IF NOT EXISTS pending_uploads (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      meta TEXT NOT NULL,
+      total_size INTEGER NOT NULL,
+      received INTEGER NOT NULL DEFAULT 0,
+      next_seq INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_pending_uploads_owner ON pending_uploads(owner_id);
+
+    -- Shared rate-limit counters, so limits hold across serverless instances.
+    CREATE TABLE IF NOT EXISTS rate_limits (
+      key TEXT PRIMARY KEY,
+      count INTEGER NOT NULL,
+      reset_at INTEGER NOT NULL
+    );
+  `);
+
+  // Sharing for free hosting: a share expires (expires_at, NULL = never for older shares), and a
+  // document uploaded only to be sent (share_only = 1) is removed once none of its shares is active.
+  await migrateAddColumn(db, 'document_shares', 'expires_at', 'INTEGER');
+  await migrateAddColumn(db, 'documents', 'share_only', 'INTEGER NOT NULL DEFAULT 0');
 }
 
 /** Idempotent ALTER TABLE ADD COLUMN for databases created before a column existed. */
-function migrateAddColumn(db: Database.Database, table: string, column: string, definition: string): boolean {
-  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+async function migrateAddColumn(db: Db, table: string, column: string, definition: string): Promise<boolean> {
+  const cols = (await db.prepare(`PRAGMA table_info(${table})`).all()) as Array<{ name: string }>;
   if (!cols.some((c) => c.name === column)) {
-    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    try {
+      await db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition}`);
+    } catch (err) {
+      // Two serverless instances can migrate at once; the loser sees "duplicate column".
+      if (!/duplicate column/i.test(err instanceof Error ? err.message : String(err))) throw err;
+      return false;
+    }
     return true;
   }
   return false;

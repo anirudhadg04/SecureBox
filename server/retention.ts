@@ -1,8 +1,6 @@
-import type Database from 'better-sqlite3';
-import fs from 'fs';
-import { getDatabase } from './db';
-import { generateUuid } from './crypto';
-import { resolveStoragePath } from './storage';
+import { getDatabase, type Db } from './db.js';
+import { generateUuid } from './crypto.js';
+import { deleteChunks, deleteStoredBytes } from './blobstore.js';
 
 /**
  * Retention: nothing a signed-in session (or someone who took over the account) does destroys
@@ -15,11 +13,42 @@ import { resolveStoragePath } from './storage';
  *    restore never loses anything either.
  *  - After RETENTION_MS everything hidden is purged for good by `purgeExpired`.
  * Restoring brings back ciphertext and wrapped keys only; reading them still needs the vault key.
+ *
+ * Sharing on free storage: a share expires SHARE_TTL_MS after it is sent, and a document that was
+ * uploaded only to be sent (`share_only`) is removed once it has no active share left.
  */
 export const RETENTION_MS = 7 * 24 * 60 * 60 * 1000;
 
+const DAY_MS = 24 * 60 * 60 * 1000;
+
+/** How long a share stays readable by its recipient (SHARE_TTL_DAYS, default 7). */
+export function shareTtlMs(): number {
+  const days = Number(process.env.SHARE_TTL_DAYS);
+  return (Number.isFinite(days) && days > 0 ? days : 7) * DAY_MS;
+}
+
+/** Storage quota for new accounts (USER_STORAGE_QUOTA_BYTES, default 25 MB). Existing accounts keep theirs. */
+export function defaultQuotaBytes(): number {
+  const n = Number(process.env.USER_STORAGE_QUOTA_BYTES);
+  return Number.isSafeInteger(n) && n > 0 ? n : 25 * 1024 * 1024;
+}
+
+/** A share-only upload gets this long to receive its first share before it counts as orphaned. */
+export const SHARE_ONLY_GRACE_MS = 60 * 60 * 1000;
+
+/** Chunked uploads not completed within this window are discarded. */
+export const STALE_UPLOAD_MS = DAY_MS;
+
 /** SQL condition for a document that is part of the visible vault (alias `d`). */
 export const LIVE_DOC = `d.deleted_at IS NULL AND d.archive_id IS NULL`;
+
+/** Current time in epoch milliseconds, evaluated by SQLite. */
+const NOW_MS_SQL = `(CAST((julianday('now') - 2440587.5) * 86400000 AS INTEGER))`; // ms precision
+
+/** SQL condition for a share its recipient can currently use (alias defaults to `s`). */
+export function activeShare(alias = 's'): string {
+  return `${alias}.status = 'active' AND (${alias}.expires_at IS NULL OR ${alias}.expires_at > ${NOW_MS_SQL})`;
+}
 
 /**
  * Most restore points one account may hold at once. Beyond this, operations that would create one
@@ -46,90 +75,95 @@ export class RetentionError extends Error {
   }
 }
 
-function insertRow(db: Database.Database, table: 'recovery_kits' | 'user_keypairs' | 'user_keypair_history', row: Row): void {
+async function insertRow(db: Db, table: 'recovery_kits' | 'user_keypairs' | 'user_keypair_history', row: Row): Promise<void> {
   const cols = Object.keys(row);
   if (!cols.every((c) => /^[a-z_]+$/.test(c))) throw new Error('Invalid snapshot row.');
-  db.prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`).run(...cols.map((c) => row[c]));
+  await db
+    .prepare(`INSERT INTO ${table} (${cols.join(', ')}) VALUES (${cols.map(() => '?').join(', ')})`)
+    .run(...cols.map((c) => row[c] as string | number | null));
 }
 
-function capture(db: Database.Database, userId: string, fields: SnapshotField[]): Snapshot {
+async function capture(db: Db, userId: string, fields: SnapshotField[]): Promise<Snapshot> {
   const snap: Snapshot = {};
   if (fields.includes('wrap')) {
-    snap.wrap = (db.prepare(`SELECT vault_key_wrap FROM users WHERE id = ?`).get(userId) as { vault_key_wrap: string | null }).vault_key_wrap;
+    snap.wrap = ((await db.prepare(`SELECT vault_key_wrap FROM users WHERE id = ?`).get(userId)) as { vault_key_wrap: string | null }).vault_key_wrap;
   }
   if (fields.includes('kit')) {
-    snap.kit = (db.prepare(`SELECT * FROM recovery_kits WHERE user_id = ?`).get(userId) as Row | undefined) ?? null;
+    snap.kit = ((await db.prepare(`SELECT * FROM recovery_kits WHERE user_id = ?`).get(userId)) as Row | undefined) ?? null;
   }
   if (fields.includes('keys')) {
     snap.keys = {
-      keypair: (db.prepare(`SELECT * FROM user_keypairs WHERE user_id = ?`).get(userId) as Row | undefined) ?? null,
-      history: db.prepare(`SELECT * FROM user_keypair_history WHERE user_id = ?`).all(userId) as Row[],
+      keypair: ((await db.prepare(`SELECT * FROM user_keypairs WHERE user_id = ?`).get(userId)) as Row | undefined) ?? null,
+      history: (await db.prepare(`SELECT * FROM user_keypair_history WHERE user_id = ?`).all(userId)) as Row[],
     };
   }
   if (fields.includes('docKeys')) {
-    const rows = db.prepare(`SELECT id, wrapped_key_owner FROM documents WHERE owner_id = ? AND archive_id IS NULL`).all(userId) as Array<{ id: string; wrapped_key_owner: string }>;
+    const rows = (await db.prepare(`SELECT id, wrapped_key_owner FROM documents WHERE owner_id = ? AND archive_id IS NULL`).all(userId)) as Array<{
+      id: string;
+      wrapped_key_owner: string;
+    }>;
     snap.docKeys = Object.fromEntries(rows.map((r) => [r.id, r.wrapped_key_owner]));
   }
   return snap;
 }
 
-function apply(db: Database.Database, userId: string, snap: Snapshot, now: number): void {
+async function apply(db: Db, userId: string, snap: Snapshot, now: number): Promise<void> {
   if ('wrap' in snap) {
-    db.prepare(`UPDATE users SET vault_key_wrap = ?, updated_at = ? WHERE id = ?`).run(snap.wrap ?? null, now, userId);
+    await db.prepare(`UPDATE users SET vault_key_wrap = ?, updated_at = ? WHERE id = ?`).run(snap.wrap ?? null, now, userId);
   }
   if ('kit' in snap) {
-    db.prepare(`DELETE FROM recovery_kits WHERE user_id = ?`).run(userId);
-    if (snap.kit) insertRow(db, 'recovery_kits', { ...snap.kit, user_id: userId });
+    await db.prepare(`DELETE FROM recovery_kits WHERE user_id = ?`).run(userId);
+    if (snap.kit) await insertRow(db, 'recovery_kits', { ...snap.kit, user_id: userId });
   }
   if (snap.keys) {
-    db.prepare(`DELETE FROM user_keypair_history WHERE user_id = ?`).run(userId);
-    db.prepare(`DELETE FROM user_keypairs WHERE user_id = ?`).run(userId);
-    if (snap.keys.keypair) insertRow(db, 'user_keypairs', { ...snap.keys.keypair, user_id: userId });
-    for (const h of snap.keys.history) insertRow(db, 'user_keypair_history', { ...h, user_id: userId });
+    await db.prepare(`DELETE FROM user_keypair_history WHERE user_id = ?`).run(userId);
+    await db.prepare(`DELETE FROM user_keypairs WHERE user_id = ?`).run(userId);
+    if (snap.keys.keypair) await insertRow(db, 'user_keypairs', { ...snap.keys.keypair, user_id: userId });
+    for (const h of snap.keys.history) await insertRow(db, 'user_keypair_history', { ...h, user_id: userId });
   }
   if (snap.docKeys) {
     const upd = db.prepare(`UPDATE documents SET wrapped_key_owner = ?, updated_at = ? WHERE id = ? AND owner_id = ?`);
-    for (const [id, wrapped] of Object.entries(snap.docKeys)) upd.run(wrapped, now, id, userId);
+    for (const [id, wrapped] of Object.entries(snap.docKeys)) await upd.run(wrapped, now, id, userId);
   }
 }
 
 /**
  * Saves the current value of `fields` as a restore point. With `vault`, also moves every document
  * (live or recently deleted) and incoming share into it. Call inside the transaction that then
- * overwrites those fields. Returns the archive id.
+ * overwrites those fields, passing that transaction's handle. Returns the archive id.
  */
-export function createArchive(
-  db: Database.Database,
+export async function createArchive(
+  db: Db,
   userId: string,
   reason: ArchiveReason,
   fields: SnapshotField[],
   opts: { vault?: boolean; now?: number; swap?: boolean } = {}
-): string {
+): Promise<string> {
   const now = opts.now ?? Date.now();
   // A restore swaps one point for another, so it never grows the count.
   if (!opts.swap) {
-    const { n } = db.prepare(`SELECT COUNT(*) AS n FROM vault_archives WHERE user_id = ? AND purge_at > ?`).get(userId, now) as { n: number };
+    const { n } = (await db.prepare(`SELECT COUNT(*) AS n FROM vault_archives WHERE user_id = ? AND purge_at > ?`).get(userId, now)) as { n: number };
     if (n >= MAX_RESTORE_POINTS) throw new RetentionError(429, 'Too many security changes in the last 7 days. Try again later.');
   }
   const id = generateUuid();
-  const snap = capture(db, userId, fields);
+  const snap = await capture(db, userId, fields);
   let documentCount = 0;
   if (opts.vault) {
     snap.vault = true;
-    documentCount = db.prepare(`UPDATE documents SET archive_id = ? WHERE owner_id = ? AND archive_id IS NULL`).run(id, userId).changes;
-    db.prepare(`UPDATE document_shares SET archive_id = ? WHERE recipient_id = ? AND archive_id IS NULL`).run(id, userId);
+    documentCount = (await db.prepare(`UPDATE documents SET archive_id = ? WHERE owner_id = ? AND archive_id IS NULL`).run(id, userId)).changes;
+    await db.prepare(`UPDATE document_shares SET archive_id = ? WHERE recipient_id = ? AND archive_id IS NULL`).run(id, userId);
   }
-  db.prepare(
-    `INSERT INTO vault_archives (id, user_id, reason, snapshot, document_count, created_at, purge_at) VALUES (?, ?, ?, ?, ?, ?, ?)`
-  ).run(id, userId, reason, JSON.stringify(snap), documentCount, now, now + RETENTION_MS);
+  await db
+    .prepare(`INSERT INTO vault_archives (id, user_id, reason, snapshot, document_count, created_at, purge_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
+    .run(id, userId, reason, JSON.stringify(snap), documentCount, now, now + RETENTION_MS);
   return id;
 }
 
 /** True if the visible vault holds anything: documents (incl. recently deleted) or incoming shares. */
-function vaultHasContent(db: Database.Database, userId: string): boolean {
+async function vaultHasContent(db: Db, userId: string): Promise<boolean> {
   return (
-    !!db.prepare(`SELECT 1 FROM documents WHERE owner_id = ? AND archive_id IS NULL LIMIT 1`).get(userId) ||
-    !!db.prepare(`SELECT 1 FROM document_shares WHERE recipient_id = ? AND archive_id IS NULL AND status = 'active' LIMIT 1`).get(userId)
+    !!(await db.prepare(`SELECT 1 FROM documents WHERE owner_id = ? AND archive_id IS NULL LIMIT 1`).get(userId)) ||
+    !!(await db.prepare(`SELECT 1 FROM document_shares s WHERE s.recipient_id = ? AND s.archive_id IS NULL AND ${activeShare('s')} LIMIT 1`).get(userId))
   );
 }
 
@@ -141,22 +175,20 @@ export interface ArchiveSummary {
   purgeAt: number;
 }
 
-export function listArchives(userId: string, now = Date.now()): ArchiveSummary[] {
-  return (
-    getDatabase()
-      .prepare(`SELECT id, reason, document_count, created_at, purge_at FROM vault_archives WHERE user_id = ? AND purge_at > ? ORDER BY created_at DESC`)
-      .all(userId, now) as Array<{ id: string; reason: ArchiveReason; document_count: number; created_at: number; purge_at: number }>
-  ).map((a) => ({ id: a.id, reason: a.reason, documentCount: a.document_count, createdAt: a.created_at, purgeAt: a.purge_at }));
+export async function listArchives(userId: string, now = Date.now()): Promise<ArchiveSummary[]> {
+  const rows = (await getDatabase()
+    .prepare(`SELECT id, reason, document_count, created_at, purge_at FROM vault_archives WHERE user_id = ? AND purge_at > ? ORDER BY created_at DESC`)
+    .all(userId, now)) as Array<{ id: string; reason: ArchiveReason; document_count: number; created_at: number; purge_at: number }>;
+  return rows.map((a) => ({ id: a.id, reason: a.reason, documentCount: a.document_count, createdAt: a.created_at, purgeAt: a.purge_at }));
 }
 
 /**
  * Restores a restore point by swapping it with the current state of the same fields (which is
  * kept as a new restore point). Atomic. Returns the new restore point's id, if one was needed.
  */
-export function restoreArchive(userId: string, archiveId: string, now = Date.now()): { restoredDocuments: number; replacedBy: string | null } {
-  const db = getDatabase();
-  return db.transaction(() => {
-    const row = db.prepare(`SELECT snapshot, document_count FROM vault_archives WHERE id = ? AND user_id = ? AND purge_at > ?`).get(archiveId, userId, now) as
+export async function restoreArchive(userId: string, archiveId: string, now = Date.now()): Promise<{ restoredDocuments: number; replacedBy: string | null }> {
+  return getDatabase().transaction(async (db) => {
+    const row = (await db.prepare(`SELECT snapshot, document_count FROM vault_archives WHERE id = ? AND user_id = ? AND purge_at > ?`).get(archiveId, userId, now)) as
       | { snapshot: string; document_count: number }
       | undefined;
     if (!row) throw new RetentionError(404, 'This restore point no longer exists.');
@@ -164,35 +196,37 @@ export function restoreArchive(userId: string, archiveId: string, now = Date.now
     const fields = (['wrap', 'kit', 'keys', 'docKeys'] as const).filter((f) => f in snap);
 
     // Keep what is being replaced. An empty vault left by "start over" is not worth keeping.
-    const keepCurrent = !snap.vault || vaultHasContent(db, userId);
-    const replacedBy = keepCurrent ? createArchive(db, userId, 'restore', fields.filter((f) => f !== 'docKeys' || !snap.vault), { vault: snap.vault, now, swap: true }) : null;
+    const keepCurrent = !snap.vault || (await vaultHasContent(db, userId));
+    const replacedBy = keepCurrent
+      ? await createArchive(db, userId, 'restore', fields.filter((f) => f !== 'docKeys' || !snap.vault), { vault: snap.vault, now, swap: true })
+      : null;
     if (snap.vault && !keepCurrent) {
       // The discarded empty vault may still have received shares (wrapped to its now-gone key).
-      db.prepare(`DELETE FROM document_shares WHERE recipient_id = ? AND archive_id IS NULL`).run(userId);
+      await db.prepare(`DELETE FROM document_shares WHERE recipient_id = ? AND archive_id IS NULL`).run(userId);
     }
 
-    apply(db, userId, snap, now);
+    await apply(db, userId, snap, now);
     let restoredDocuments = 0;
     if (snap.vault) {
-      restoredDocuments = db.prepare(`UPDATE documents SET archive_id = NULL WHERE archive_id = ? AND owner_id = ?`).run(archiveId, userId).changes;
-      db.prepare(`UPDATE document_shares SET archive_id = NULL WHERE archive_id = ? AND recipient_id = ?`).run(archiveId, userId);
+      restoredDocuments = (await db.prepare(`UPDATE documents SET archive_id = NULL WHERE archive_id = ? AND owner_id = ?`).run(archiveId, userId)).changes;
+      await db.prepare(`UPDATE document_shares SET archive_id = NULL WHERE archive_id = ? AND recipient_id = ?`).run(archiveId, userId);
     }
-    db.prepare(`DELETE FROM vault_archives WHERE id = ?`).run(archiveId);
+    await db.prepare(`DELETE FROM vault_archives WHERE id = ?`).run(archiveId);
     return { restoredDocuments, replacedBy };
-  })();
+  });
 }
 
 /** Bytes held by documents that are hidden (recently deleted or archived). */
-export function hiddenBytes(db: Database.Database, userId: string): number {
+export async function hiddenBytes(db: Db, userId: string): Promise<number> {
   return (
-    db.prepare(`SELECT COALESCE(SUM(ciphertext_size), 0) AS n FROM documents WHERE owner_id = ? AND (deleted_at IS NOT NULL OR archive_id IS NOT NULL)`).get(userId) as {
-      n: number;
-    }
+    (await db
+      .prepare(`SELECT COALESCE(SUM(ciphertext_size), 0) AS n FROM documents WHERE owner_id = ? AND (deleted_at IS NOT NULL OR archive_id IS NOT NULL)`)
+      .get(userId)) as { n: number }
   ).n;
 }
 
-export function liveBytes(db: Database.Database, userId: string): number {
-  return (db.prepare(`SELECT COALESCE(SUM(ciphertext_size), 0) AS n FROM documents d WHERE d.owner_id = ? AND ${LIVE_DOC}`).get(userId) as { n: number }).n;
+export async function liveBytes(db: Db, userId: string): Promise<number> {
+  return ((await db.prepare(`SELECT COALESCE(SUM(ciphertext_size), 0) AS n FROM documents d WHERE d.owner_id = ? AND ${LIVE_DOC}`).get(userId)) as { n: number }).n;
 }
 
 /**
@@ -200,54 +234,110 @@ export function liveBytes(db: Database.Database, userId: string): number {
  * capped at twice the quota, so deleting cannot be used to fill the disk. (There is deliberately
  * no "delete forever now": that would let a hijacked session destroy data immediately.)
  */
-export function quotaError(db: Database.Database, userId: string, quotaBytes: number, addBytes: number): string | null {
-  const live = liveBytes(db, userId);
+export async function quotaError(db: Db, userId: string, quotaBytes: number, addBytes: number): Promise<string | null> {
+  const live = await liveBytes(db, userId);
   if (live + addBytes > quotaBytes) return 'Storage quota exceeded. Please free up space before uploading.';
-  if (live + hiddenBytes(db, userId) + addBytes > 2 * quotaBytes) {
+  if (live + (await hiddenBytes(db, userId)) + addBytes > 2 * quotaBytes) {
     return 'Recently deleted files are using the rest of your space. They are removed for good within 7 days of deletion.';
   }
   return null;
 }
 
-/** Permanently removes everything past retention. Safe to run at any time; returns what it removed. */
-export function purgeExpired(now = Date.now()): { documents: number; archives: number } {
-  const db = getDatabase();
-  const cutoff = now - RETENTION_MS;
-  let paths: string[] = [];
-  let archives = 0;
-  db.transaction(() => {
-    const expired = db.prepare(`SELECT id FROM vault_archives WHERE purge_at <= ?`).all(now) as Array<{ id: string }>;
-    archives = expired.length;
-    const docs = db
-      .prepare(
-        `SELECT storage_path FROM documents WHERE (deleted_at IS NOT NULL AND deleted_at <= ?) OR archive_id IN (SELECT id FROM vault_archives WHERE purge_at <= ?)`
-      )
-      .all(cutoff, now) as Array<{ storage_path: string }>;
-    paths = docs.map((d) => d.storage_path);
-    // Shares on purged documents go with them (ON DELETE CASCADE).
-    db.prepare(`DELETE FROM documents WHERE (deleted_at IS NOT NULL AND deleted_at <= ?) OR archive_id IN (SELECT id FROM vault_archives WHERE purge_at <= ?)`).run(cutoff, now);
-    db.prepare(`DELETE FROM document_shares WHERE archive_id IN (SELECT id FROM vault_archives WHERE purge_at <= ?)`).run(now);
-    db.prepare(`DELETE FROM vault_archives WHERE purge_at <= ?`).run(now);
-  })();
-  // Files go after the commit; a leftover file is unreadable and unreferenced.
-  for (const p of paths) {
-    try {
-      fs.unlinkSync(resolveStoragePath(p));
-    } catch {
-      // Already gone.
-    }
+/** Permanently deletes documents (bytes, shares, row). Explicit, so it never relies on FK cascades. */
+async function hardDeleteDocuments(db: Db, docs: Array<{ id: string; storage_path: string }>): Promise<void> {
+  for (const doc of docs) {
+    await db.prepare(`DELETE FROM document_shares WHERE document_id = ?`).run(doc.id);
+    await db.prepare(`DELETE FROM documents WHERE id = ?`).run(doc.id);
   }
-  return { documents: paths.length, archives };
 }
 
-/** Runs purgeExpired now and then hourly. The timer does not keep the process alive. */
+/** Permanently removes everything past retention. Safe to run at any time; returns what it removed. */
+export async function purgeExpired(now = Date.now()): Promise<{ documents: number; archives: number }> {
+  const db = getDatabase();
+  const cutoff = now - RETENTION_MS;
+  let docs: Array<{ id: string; storage_path: string }> = [];
+  let archives = 0;
+  await db.transaction(async (tx) => {
+    const expired = (await tx.prepare(`SELECT id FROM vault_archives WHERE purge_at <= ?`).all(now)) as Array<{ id: string }>;
+    archives = expired.length;
+    docs = (await tx
+      .prepare(
+        `SELECT id, storage_path FROM documents WHERE (deleted_at IS NOT NULL AND deleted_at <= ?) OR archive_id IN (SELECT id FROM vault_archives WHERE purge_at <= ?)`
+      )
+      .all(cutoff, now)) as Array<{ id: string; storage_path: string }>;
+    await hardDeleteDocuments(tx, docs);
+    await tx.prepare(`DELETE FROM document_shares WHERE archive_id IN (SELECT id FROM vault_archives WHERE purge_at <= ?)`).run(now);
+    await tx.prepare(`DELETE FROM vault_archives WHERE purge_at <= ?`).run(now);
+  });
+  // Bytes go after the commit; leftover chunks or files are unreadable and unreferenced.
+  for (const doc of docs) await deleteStoredBytes(db, doc);
+  return { documents: docs.length, archives };
+}
+
+/**
+ * Frees storage used for sending: marks expired shares, then deletes share-only documents that
+ * have no usable share left (expired, revoked, or never shared within the grace period).
+ */
+export async function purgeSharedFiles(now = Date.now()): Promise<{ expiredShares: number; documents: number }> {
+  const db = getDatabase();
+  const expiredShares = (
+    await db.prepare(`UPDATE document_shares SET status = 'expired' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?`).run(now)
+  ).changes;
+  let docs: Array<{ id: string; storage_path: string }> = [];
+  await db.transaction(async (tx) => {
+    docs = (await tx
+      .prepare(
+        `SELECT d.id, d.storage_path FROM documents d
+         WHERE d.share_only = 1 AND d.created_at <= ?
+           AND NOT EXISTS (
+             SELECT 1 FROM document_shares s
+             WHERE s.document_id = d.id AND s.archive_id IS NULL AND s.status = 'active' AND (s.expires_at IS NULL OR s.expires_at > ?)
+           )`
+      )
+      .all(now - SHARE_ONLY_GRACE_MS, now)) as Array<{ id: string; storage_path: string }>;
+    await hardDeleteDocuments(tx, docs);
+  });
+  for (const doc of docs) await deleteStoredBytes(db, doc);
+  return { expiredShares, documents: docs.length };
+}
+
+/** Discards chunked uploads that were never completed. */
+export async function purgeStaleUploads(now = Date.now()): Promise<number> {
+  const db = getDatabase();
+  const stale = (await db.prepare(`SELECT id FROM pending_uploads WHERE created_at <= ?`).all(now - STALE_UPLOAD_MS)) as Array<{ id: string }>;
+  for (const { id } of stale) {
+    await db.prepare(`DELETE FROM pending_uploads WHERE id = ?`).run(id);
+    // Only delete chunks that no completed document owns.
+    if (!(await db.prepare(`SELECT 1 FROM documents WHERE id = ?`).get(id))) await deleteChunks(db, id);
+  }
+  return stale.length;
+}
+
+/** Everything periodic: run by the hourly sweeper (Docker) or the daily cron (Vercel). */
+export async function runMaintenance(now = Date.now()): Promise<Record<string, number>> {
+  const purged = await purgeExpired(now);
+  const shared = await purgeSharedFiles(now);
+  const uploads = await purgeStaleUploads(now);
+  const db = getDatabase();
+  const rateLimits = (await db.prepare(`DELETE FROM rate_limits WHERE reset_at <= ?`).run(now)).changes;
+  const sessions = (await db.prepare(`DELETE FROM sessions WHERE expires_at <= ?`).run(now)).changes;
+  return {
+    documents: purged.documents,
+    archives: purged.archives,
+    expiredShares: shared.expiredShares,
+    sharedFilesRemoved: shared.documents,
+    staleUploads: uploads,
+    rateLimits,
+    sessions,
+  };
+}
+
+/** Runs maintenance now and then hourly. The timer does not keep the process alive. */
 export function startRetentionSweeper(intervalMs = 60 * 60 * 1000): () => void {
   const run = () => {
-    try {
-      purgeExpired();
-    } catch (err) {
-      console.error('[retention] purge failed:', err instanceof Error ? err.message : err);
-    }
+    runMaintenance().catch((err) => {
+      console.error('[retention] maintenance failed:', err instanceof Error ? err.message : err);
+    });
   };
   run();
   const timer = setInterval(run, intervalMs);

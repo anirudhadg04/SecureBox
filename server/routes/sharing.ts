@@ -1,9 +1,9 @@
 import { Router, Response } from 'express';
-import { getDatabase } from '../db';
-import { generateUuid, isValidKekEnvelopePayload } from '../crypto';
-import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware';
-import { audit } from '../audit';
-import { LIVE_DOC } from '../retention';
+import { getDatabase } from '../db.js';
+import { generateUuid, isValidKekEnvelopePayload } from '../crypto.js';
+import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware.js';
+import { audit } from '../audit.js';
+import { activeShare, LIVE_DOC, shareTtlMs } from '../retention.js';
 
 export const sharingRouter = Router();
 
@@ -52,12 +52,12 @@ class RotationAbort extends Error {
  * GET /api/sharing/public-key/:username
  * Looks up a recipient's published ECDH public key (JWK) by username.
  */
-sharingRouter.get('/public-key/:username', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+sharingRouter.get('/public-key/:username', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const usernameParam = req.params.username;
   const targetUsername = (typeof usernameParam === 'string' ? usernameParam : '').trim().toLowerCase();
   const db = getDatabase();
 
-  const user = db.prepare(`
+  const user = await db.prepare(`
     SELECT u.id, u.username, k.public_key_jwk, k.key_version
     FROM users u
     JOIN user_keypairs k ON u.id = k.user_id
@@ -87,7 +87,7 @@ sharingRouter.get('/public-key/:username', requireAuth, (req: AuthenticatedReque
  * Registers or updates the authenticated user's sharing keypair.
  * Stores public key in plaintext and user-encrypted private key.
  */
-sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+sharingRouter.post('/keypair', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const { publicKeyJwk, encryptedPrivateKey } = req.body;
 
@@ -99,7 +99,7 @@ sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequ
 
   const db = getDatabase();
   const now = Date.now();
-  const existing = db.prepare(`SELECT public_key_jwk, key_version, encrypted_private_key FROM user_keypairs WHERE user_id = ?`).get(userId) as
+  const existing = await db.prepare(`SELECT public_key_jwk, key_version, encrypted_private_key FROM user_keypairs WHERE user_id = ?`).get(userId) as
     | { public_key_jwk: string; key_version: number; encrypted_private_key: string }
     | undefined;
 
@@ -118,13 +118,13 @@ sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequ
       res.status(409).json({ error: 'A sharing keypair already exists. Use key rotation to replace it.' });
       return;
     }
-    db.prepare(`UPDATE user_keypairs SET encrypted_private_key = ? WHERE user_id = ?`).run(encryptedPrivateKey, userId);
+    await db.prepare(`UPDATE user_keypairs SET encrypted_private_key = ? WHERE user_id = ?`).run(encryptedPrivateKey, userId);
     audit(req, { userId, action: 'sharing.keypair_publish', resourceType: 'keypair', resourceId: userId, status: 'success', details: { version: existing.key_version, rewrap: true } });
     res.json({ message: 'Sharing keypair updated.', keyVersion: existing.key_version });
     return;
   }
 
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO user_keypairs (user_id, public_key_jwk, encrypted_private_key, key_version, created_at)
     VALUES (?, ?, ?, 1, ?)
   `).run(userId, canonicalPublicJwk(publicKeyJwk), encryptedPrivateKey, now);
@@ -137,11 +137,11 @@ sharingRouter.post('/keypair', requireAuth, requireCsrf, (req: AuthenticatedRequ
  * GET /api/sharing/keypair
  * Retrieves the authenticated user's own keypair (including encrypted private key).
  */
-sharingRouter.get('/keypair', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+sharingRouter.get('/keypair', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const db = getDatabase();
 
-  const keypair = db.prepare(`
+  const keypair = await db.prepare(`
     SELECT public_key_jwk, encrypted_private_key, key_version
     FROM user_keypairs
     WHERE user_id = ?
@@ -168,8 +168,8 @@ sharingRouter.get('/keypair', requireAuth, (req: AuthenticatedRequest, res: Resp
  * Returns the caller's retired keypairs (private keys still KEK-encrypted) so the client can
  * open shares that were wrapped to an older public key.
  */
-sharingRouter.get('/keypair/history', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
-  const rows = getDatabase().prepare(`
+sharingRouter.get('/keypair/history', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const rows = await getDatabase().prepare(`
     SELECT key_version, public_key_jwk, encrypted_private_key, created_at, retired_at
     FROM user_keypair_history WHERE user_id = ? ORDER BY key_version DESC
   `).all(req.user!.id) as Array<{
@@ -198,7 +198,7 @@ sharingRouter.get('/keypair/history', requireAuth, (req: AuthenticatedRequest, r
  *         rewrappedShares: [{ shareId, wrappedKeyRecipient, ephemeralPublicKeyJwk }] }
  * Shares not re-wrapped keep their old recipient_key_version and stay openable via history.
  */
-sharingRouter.post('/keypair/rotate', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+sharingRouter.post('/keypair/rotate', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const { publicKeyJwk, encryptedPrivateKey, expectedKeyVersion, rewrappedShares = [] } = req.body ?? {};
 
@@ -225,8 +225,8 @@ sharingRouter.post('/keypair/rotate', requireAuth, requireCsrf, (req: Authentica
   const now = Date.now();
 
   try {
-    const newVersion = db.transaction((): number => {
-      const current = db.prepare(`
+    const newVersion = await db.transaction(async (db): Promise<number> => {
+      const current = await db.prepare(`
         SELECT public_key_jwk, encrypted_private_key, key_version, created_at FROM user_keypairs WHERE user_id = ?
       `).get(userId) as { public_key_jwk: string; encrypted_private_key: string; key_version: number; created_at: number } | undefined;
 
@@ -242,24 +242,24 @@ sharingRouter.post('/keypair/rotate', requireAuth, requireCsrf, (req: Authentica
       const updateShare = db.prepare(`
         UPDATE document_shares
         SET wrapped_key_recipient = ?, ephemeral_public_key_jwk = ?, recipient_key_version = ?
-        WHERE id = ? AND recipient_id = ? AND status = 'active' AND archive_id IS NULL
+        WHERE id = ? AND recipient_id = ? AND archive_id IS NULL AND ${activeShare('document_shares')}
       `);
       for (const r of rewrappedShares as Array<{ shareId: string; wrappedKeyRecipient: string; ephemeralPublicKeyJwk: EcPublicJwk }>) {
-        const result = updateShare.run(r.wrappedKeyRecipient, canonicalPublicJwk(r.ephemeralPublicKeyJwk), next, r.shareId, userId);
+        const result = await updateShare.run(r.wrappedKeyRecipient, canonicalPublicJwk(r.ephemeralPublicKeyJwk), next, r.shareId, userId);
         if (result.changes !== 1) {
           throw new RotationAbort(409, 'share_not_rewrappable', 'A share changed during rotation. Reload and try again.');
         }
       }
 
-      db.prepare(`
+      await db.prepare(`
         INSERT INTO user_keypair_history (user_id, key_version, public_key_jwk, encrypted_private_key, created_at, retired_at)
         VALUES (?, ?, ?, ?, ?, ?)
       `).run(userId, current.key_version, current.public_key_jwk, current.encrypted_private_key, current.created_at, now);
-      db.prepare(`
+      await db.prepare(`
         UPDATE user_keypairs SET public_key_jwk = ?, encrypted_private_key = ?, key_version = ?, created_at = ? WHERE user_id = ?
       `).run(canonicalPublicJwk(publicKeyJwk), encryptedPrivateKey, next, now, userId);
       return next;
-    })();
+    });
 
     audit(req, { userId, action: 'sharing.keypair_rotate', resourceType: 'keypair', resourceId: userId, status: 'success', details: { version: newVersion, rewrappedShares: rewrappedShares.length } });
     res.json({ keyVersion: newVersion, rewrappedShares: rewrappedShares.length });
@@ -278,7 +278,7 @@ sharingRouter.post('/keypair/rotate', requireAuth, requireCsrf, (req: Authentica
  * POST /api/sharing/share
  * Creates a recipient-bound document share grant.
  */
-sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+sharingRouter.post('/share', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const senderId = req.user!.id;
   const {
     documentId,
@@ -303,7 +303,7 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
   const db = getDatabase();
 
   // Verify sender is owner of the document
-  const doc = db.prepare(`SELECT d.id, d.name FROM documents d WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`).get(documentId, senderId);
+  const doc = await db.prepare(`SELECT d.id, d.name FROM documents d WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`).get(documentId, senderId);
   if (!doc) {
     audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: String(documentId), status: 'denied', details: { reason: 'not_owner' } });
     res.status(404).json({ error: 'Document not found or you are not the owner.' });
@@ -311,7 +311,7 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
   }
 
   // Look up recipient
-  const recipient = db.prepare(`
+  const recipient = await db.prepare(`
     SELECT u.id, u.username, k.key_version
     FROM users u LEFT JOIN user_keypairs k ON k.user_id = u.id
     WHERE lower(u.username) = ?
@@ -339,19 +339,21 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
 
   const shareId = generateUuid();
   const now = Date.now();
+  // Shares expire so free hosting storage frees itself; see retention.purgeSharedFiles.
+  const expiresAt = now + shareTtlMs();
 
   // Revoke any previous active share for this document and recipient
-  db.prepare(`
+  await db.prepare(`
     UPDATE document_shares SET status = 'revoked', revoked_at = ?
     WHERE document_id = ? AND recipient_id = ? AND status = 'active'
   `).run(now, documentId, recipient.id);
 
   // Insert share
-  db.prepare(`
+  await db.prepare(`
     INSERT INTO document_shares (
       id, document_id, sender_id, recipient_id, wrapped_key_recipient,
-      ephemeral_public_key_jwk, permission, status, created_at, recipient_key_version
-    ) VALUES (?, ?, ?, ?, ?, ?, 'read', 'active', ?, ?)
+      ephemeral_public_key_jwk, permission, status, created_at, recipient_key_version, expires_at
+    ) VALUES (?, ?, ?, ?, ?, ?, 'read', 'active', ?, ?, ?)
   `).run(
     shareId,
     documentId,
@@ -360,7 +362,8 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
     wrappedKeyRecipient,
     JSON.stringify(ephemeralPublicKeyJwk),
     now,
-    recipient.key_version
+    recipient.key_version,
+    expiresAt
   );
 
   audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document_share', resourceId: shareId, status: 'success', details: { documentId, recipientId: recipient.id } });
@@ -370,6 +373,7 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
     recipientUsername: recipient.username,
     recipientKeyVersion: recipient.key_version,
     createdAt: now,
+    expiresAt,
   });
 });
 
@@ -377,20 +381,20 @@ sharingRouter.post('/share', requireAuth, requireCsrf, (req: AuthenticatedReques
  * GET /api/sharing/shared-with-me
  * Lists documents shared with the authenticated user.
  */
-sharingRouter.get('/shared-with-me', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+sharingRouter.get('/shared-with-me', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const db = getDatabase();
 
-  const shares = db.prepare(`
+  const shares = await db.prepare(`
     SELECT 
       s.id AS share_id, s.document_id, s.wrapped_key_recipient, s.ephemeral_public_key_jwk,
-      s.recipient_key_version, s.created_at AS shared_at,
+      s.recipient_key_version, s.created_at AS shared_at, s.expires_at,
       u.username AS sender_username,
       d.name AS document_name, d.ciphertext_size, d.plaintext_size, d.mime_type, d.format_version, d.file_count
     FROM document_shares s
     JOIN documents d ON s.document_id = d.id
     JOIN users u ON s.sender_id = u.id
-    WHERE s.recipient_id = ? AND s.status = 'active' AND s.archive_id IS NULL AND ${LIVE_DOC}
+    WHERE s.recipient_id = ? AND s.archive_id IS NULL AND ${activeShare('s')} AND ${LIVE_DOC}
     ORDER BY s.created_at DESC
   `).all(userId) as Array<{
     share_id: string;
@@ -399,6 +403,7 @@ sharingRouter.get('/shared-with-me', requireAuth, (req: AuthenticatedRequest, re
     ephemeral_public_key_jwk: string;
     recipient_key_version: number;
     shared_at: number;
+    expires_at: number | null;
     sender_username: string;
     document_name: string;
     ciphertext_size: number;
@@ -420,14 +425,15 @@ sharingRouter.get('/shared-with-me', requireAuth, (req: AuthenticatedRequest, re
  * GET /api/sharing/shared-by-me
  * Lists documents shared by the authenticated user to other users.
  */
-sharingRouter.get('/shared-by-me', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+sharingRouter.get('/shared-by-me', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const db = getDatabase();
 
-  const shares = db.prepare(`
+  const shares = await db.prepare(`
     SELECT 
-      s.id AS share_id, s.document_id, s.status, s.permission,
-      s.created_at AS shared_at,
+      s.id AS share_id, s.document_id, s.permission,
+      CASE WHEN s.status = 'active' AND s.expires_at IS NOT NULL AND s.expires_at <= ? THEN 'expired' ELSE s.status END AS status,
+      s.created_at AS shared_at, s.expires_at, d.share_only,
       u.username AS recipient_username,
       d.name AS document_name, d.ciphertext_size, d.plaintext_size, d.mime_type, d.format_version, d.file_count
     FROM document_shares s
@@ -435,12 +441,14 @@ sharingRouter.get('/shared-by-me', requireAuth, (req: AuthenticatedRequest, res:
     JOIN users u ON s.recipient_id = u.id
     WHERE s.sender_id = ? AND ${LIVE_DOC}
     ORDER BY s.created_at DESC
-  `).all(userId) as Array<{
+  `).all(Date.now(), userId) as Array<{
     share_id: string;
     document_id: string;
     status: string;
     permission: string;
     shared_at: number;
+    expires_at: number | null;
+    share_only: number;
     recipient_username: string;
     document_name: string;
     ciphertext_size: number;
@@ -457,7 +465,7 @@ sharingRouter.get('/shared-by-me', requireAuth, (req: AuthenticatedRequest, res:
  * POST /api/sharing/revoke
  * Revokes an existing document share.
  */
-sharingRouter.post('/revoke', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+sharingRouter.post('/revoke', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const { shareId } = req.body;
 
@@ -469,7 +477,7 @@ sharingRouter.post('/revoke', requireAuth, requireCsrf, (req: AuthenticatedReque
   const db = getDatabase();
 
   // Ensure caller is sender or document owner
-  const share = db.prepare(`
+  const share = await db.prepare(`
     SELECT s.id, s.document_id, s.sender_id, d.owner_id
     FROM document_shares s
     JOIN documents d ON s.document_id = d.id
@@ -483,7 +491,7 @@ sharingRouter.post('/revoke', requireAuth, requireCsrf, (req: AuthenticatedReque
   }
 
   const now = Date.now();
-  db.prepare(`UPDATE document_shares SET status = 'revoked', revoked_at = ? WHERE id = ?`).run(now, shareId);
+  await db.prepare(`UPDATE document_shares SET status = 'revoked', revoked_at = ? WHERE id = ?`).run(now, shareId);
 
   audit(req, { userId, action: 'sharing.revoke', resourceType: 'document_share', resourceId: shareId, status: 'success' });
   res.json({ message: 'Document share grant revoked successfully.' });

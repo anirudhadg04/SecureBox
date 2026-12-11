@@ -198,6 +198,13 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
     }
     setSavingToVault(true);
     try {
+      if (savedDocId) {
+        // Already uploaded to send it: keep that copy instead of uploading again.
+        await api.keepDocument(savedDocId);
+        setSavedToVault(true);
+        window.dispatchEvent(new CustomEvent('securebox:shares-updated'));
+        return;
+      }
       const wrappedKeyOwner = await wrapOwnerKeyWithKek(keyHex, masterKek, user.id);
 
       const uploadRes = await api.uploadDocumentBinary(encryptedSbox, {
@@ -571,10 +578,7 @@ export const EncryptPanel: React.FC<EncryptPanelProps> = ({ onRequireRegister, s
           plaintextSize={encryptedSummary?.totalSize ?? encryptedSbox?.size ?? 0}
           formatVersion={encryptedFormat}
           fileCount={encryptedSummary?.fileCount || 1}
-          onDocSavedToVault={(id) => {
-            setSavedDocId(id);
-            setSavedToVault(true);
-          }}
+          onDocUploadedForSharing={(id) => setSavedDocId(id)}
           onClose={() => setShowSendKeyModal(false)}
           onShareCreated={() => {
             window.dispatchEvent(new CustomEvent('securebox:shares-updated'));

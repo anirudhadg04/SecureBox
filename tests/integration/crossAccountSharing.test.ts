@@ -43,7 +43,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
     const username = `${usernamePrefix}_${uniqueSuffix}`;
     const email = `${username}@example.com`;
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO users (id, username, email, password_hash, password_salt, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(userId, username, email, hash, salt, now, now);
@@ -53,7 +53,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
     const csrfToken = generateSecureToken();
     const sessionId = `ses_${uniqueSuffix}`;
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO sessions (id, user_id, session_token_hash, csrf_token, expires_at, created_at, last_active_at)
       VALUES (?, ?, ?, ?, ?, ?, ?)
     `).run(sessionId, userId, tokenHash, csrfToken, now + 86400000, now, now);
@@ -65,7 +65,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
     const kek = await deriveMasterKek('TestPassword123!', userId);
     const encryptedPrivateKey = await wrapPrivateJwkWithKek(privateJwk, kek, userId);
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO user_keypairs (user_id, public_key_jwk, encrypted_private_key, key_version, created_at)
       VALUES (?, ?, ?, 1, ?)
     `).run(userId, JSON.stringify(publicJwk), encryptedPrivateKey, now);
@@ -176,7 +176,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
 
     // 7. Confirm share record is persisted for Alice's backend user ID in SQLite
     const db = getDatabase();
-    const shareRow = db.prepare('SELECT * FROM document_shares WHERE id = ?').get(shareId) as any;
+    const shareRow = await db.prepare('SELECT * FROM document_shares WHERE id = ?').get(shareId) as any;
     expect(shareRow).toBeDefined();
     expect(shareRow.sender_id).toBe(bob.userId);
     expect(shareRow.recipient_id).toBe(alice.userId);
@@ -306,7 +306,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
     // Create a real document for Bob
     const db = getDatabase();
     const docId = `doc_${Date.now()}`;
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO documents (id, owner_id, name, ciphertext_size, plaintext_size, mime_type, format_version, file_count, storage_path, sha256_ciphertext, wrapped_key_owner, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(docId, bob.userId, 'my_file', 100, 100, 'text/plain', 1, 1, 'dummy_path', 'dummy_hash', 'dummy_key', Date.now(), Date.now());
@@ -410,7 +410,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
     const db = getDatabase();
     const legacyDocId = `legacy_${Date.now()}`;
     const rawLegacyKey = '4f9a12c8b73e65d0a1b2c3d4e5f678904f9a12c8b73e65d0a1b2c3d4e5f67890';
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO documents (id, owner_id, name, ciphertext_size, plaintext_size, mime_type, format_version, file_count, storage_path, sha256_ciphertext, wrapped_key_owner, created_at, updated_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(legacyDocId, owner.userId, 'legacy_doc', 100, 50, 'text/plain', 1, 1, 'dummy_path', '0'.repeat(64), rawLegacyKey, Date.now(), Date.now());
@@ -452,7 +452,7 @@ describe('Cross-Account Sharing & Cryptographic Verification End-to-End', () => 
     });
     expect(patchRes.status).toBe(200);
 
-    const updatedRow = db.prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(legacyDocId) as { wrapped_key_owner: string };
+    const updatedRow = await db.prepare(`SELECT wrapped_key_owner FROM documents WHERE id = ?`).get(legacyDocId) as { wrapped_key_owner: string };
     expect(updatedRow.wrapped_key_owner).toBe(wrappedByOwner);
     const unwrappedHex = await unwrapOwnerKeyWithKek(updatedRow.wrapped_key_owner, owner.kek, owner.userId);
     expect(unwrappedHex).toBe(rawLegacyKey);

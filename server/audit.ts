@@ -1,7 +1,6 @@
-import type Database from 'better-sqlite3';
 import type { Request } from 'express';
-import { getDatabase } from './db';
-import { generateUuid } from './crypto';
+import { getDatabase, type Db } from './db.js';
+import { generateUuid } from './crypto.js';
 
 export type AuditStatus = 'success' | 'failure' | 'denied';
 
@@ -54,10 +53,10 @@ export function sanitizeAuditDetails(value: unknown, depth = 0): unknown {
  * Inserts one row into audit_logs. Never throws: an audit write failure must
  * not turn a successful user action into an error response.
  */
-export function recordAuditLog(db: Database.Database, event: AuditEvent): void {
+export async function recordAuditLog(db: Db, event: AuditEvent): Promise<void> {
   try {
     const details = event.details ? sanitizeAuditDetails(event.details) : null;
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO audit_logs (id, user_id, action, resource_type, resource_id, ip_address, status, details, created_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
@@ -76,9 +75,23 @@ export function recordAuditLog(db: Database.Database, event: AuditEvent): void {
   }
 }
 
-/** Convenience wrapper that fills in the client IP and default DB from the request. */
-export function audit(req: Request, event: Omit<AuditEvent, 'ipAddress'>): void {
-  recordAuditLog(getDatabase(), { ...event, ipAddress: clientIp(req) });
+/**
+ * Convenience wrapper that fills in the client IP and default DB from the request. Fire-and-forget
+ * (the returned promise never rejects); on Vercel the write is registered with waitUntil so it
+ * still completes after the response has been sent.
+ */
+export function audit(req: Request, event: Omit<AuditEvent, 'ipAddress'>): Promise<void> {
+  const pending = recordAuditLog(getDatabase(), { ...event, ipAddress: clientIp(req) });
+  keepAlive(pending);
+  return pending;
+}
+
+/** Vercel's request context (what @vercel/functions' waitUntil uses); absent everywhere else. */
+export function keepAlive(promise: Promise<unknown>): void {
+  const ctx = (globalThis as Record<symbol, { get?: () => { waitUntil?: (p: Promise<unknown>) => void } } | undefined>)[
+    Symbol.for('@vercel/request-context')
+  ];
+  ctx?.get?.()?.waitUntil?.(promise.catch(() => {}));
 }
 
 /** req.ip throws once the socket is gone (e.g. an aborted upload); auditing must still succeed. */

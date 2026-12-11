@@ -5,13 +5,11 @@
  * restoring swaps state rather than discarding it.
  */
 import { describe, expect, it, beforeAll, afterAll, afterEach } from 'vitest';
-import fs from 'fs';
 import { startBrowserHarness, BrowserHarness, realFetch } from '../helpers/browserHarness';
 import { getDatabase } from '../../server/db';
 import { resetRateLimitStore } from '../../server/middleware';
 import { MailMessage, setMailSenderForTesting } from '../../server/mailer';
 import { MAX_RESTORE_POINTS, purgeExpired, RETENTION_MS } from '../../server/retention';
-import { resolveStoragePath } from '../../server/storage';
 import { api, ApiError } from '../../src/services/api';
 import { shareContextInfo } from '../../src/ui/context/AuthContext';
 import { encryptDocument } from '../../src/core/crypto/service';
@@ -69,8 +67,11 @@ async function switchAccount(identifier: string, password: string) {
   await h.waitFor(() => h.ctx().authState === 'authenticated' && (h.ctx().isVaultUnlocked || h.ctx().vaultLockReason === 'password_mismatch'));
 }
 
-const storedPath = (docId: string) =>
-  (getDatabase().prepare(`SELECT storage_path FROM documents WHERE id = ?`).get(docId) as { storage_path: string } | undefined)?.storage_path;
+const storedPath = async (docId: string) =>
+  ((await getDatabase().prepare(`SELECT storage_path FROM documents WHERE id = ?`).get(docId)) as { storage_path: string } | undefined)?.storage_path;
+/** Encrypted bytes held for a document (chunks in the database). */
+const storedChunks = async (docId: string) =>
+  ((await getDatabase().prepare(`SELECT COUNT(*) AS n FROM document_chunks WHERE document_id = ?`).get(docId)) as { n: number }).n;
 
 describe('Retention: soft delete, restore points, purge', () => {
   beforeAll(() => {
@@ -128,13 +129,12 @@ describe('Retention: soft delete, restore points, purge', () => {
 
     // Delete again; purging before 7 days keeps it, after removes the row and the file.
     await api.deleteDocument(docId);
-    const file = resolveStoragePath(storedPath(docId)!);
-    expect(fs.existsSync(file)).toBe(true);
-    purgeExpired(Date.now() + 6 * DAY);
-    expect(storedPath(docId)).toBeDefined();
-    purgeExpired(Date.now() + RETENTION_MS + DAY);
-    expect(storedPath(docId)).toBeUndefined();
-    expect(fs.existsSync(file)).toBe(false);
+    expect(await storedChunks(docId)).toBeGreaterThan(0);
+    await purgeExpired(Date.now() + 6 * DAY);
+    expect(await storedPath(docId)).toBeDefined();
+    await purgeExpired(Date.now() + RETENTION_MS + DAY);
+    expect(await storedPath(docId)).toBeUndefined();
+    expect(await storedChunks(docId)).toBe(0);
     await expect(api.restoreDocument(docId)).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 404);
   }, 120_000);
 
@@ -189,8 +189,8 @@ describe('Retention: soft delete, restore points, purge', () => {
     expect((await api.listDocuments()).documents).toHaveLength(0);
     expect(outbox.map((m) => [m.to, m.subject])).toContainEqual([email, 'Your SecureBox vault was cleared']);
     for (const m of outbox) expect(m.text).not.toMatch(/SBRC-|notes/);
-    // Nothing was deleted: the file is still on disk, hidden in a restore point.
-    expect(fs.existsSync(resolveStoragePath(storedPath(docId)!))).toBe(true);
+    // Nothing was deleted: the encrypted bytes are still stored, hidden in a restore point.
+    expect(await storedChunks(docId)).toBeGreaterThan(0);
 
     // The owner takes the account back with their own reset, and finds the attacker's vault.
     await resetPasswordByEmail(email, OWNER_AGAIN);
@@ -229,10 +229,10 @@ describe('Retention: soft delete, restore points, purge', () => {
 
     // Start over again and let the restore point expire.
     await h.run((c) => c.startFreshVault(PASSWORD));
-    const file = resolveStoragePath(storedPath(docId)!);
-    purgeExpired(Date.now() + RETENTION_MS + DAY);
-    expect(storedPath(docId)).toBeUndefined();
-    expect(fs.existsSync(file)).toBe(false);
+    expect(await storedChunks(docId)).toBeGreaterThan(0);
+    await purgeExpired(Date.now() + RETENTION_MS + DAY);
+    expect(await storedPath(docId)).toBeUndefined();
+    expect(await storedChunks(docId)).toBe(0);
     expect(await api.listRestorePoints()).toEqual([]);
   }, 120_000);
 
@@ -244,7 +244,7 @@ describe('Retention: soft delete, restore points, purge', () => {
     const [real] = await api.listRestorePoints();
     await h.run((c) => c.confirmPendingRecoveryKit());
     const now = Date.now();
-    const ins = getDatabase().prepare(`INSERT INTO vault_archives (id, user_id, reason, snapshot, document_count, created_at, purge_at) VALUES (?, ?, 'recovery_kit_replaced', '{"kit":null}', 0, ?, ?)`);
+    const ins = await getDatabase().prepare(`INSERT INTO vault_archives (id, user_id, reason, snapshot, document_count, created_at, purge_at) VALUES (?, ?, 'recovery_kit_replaced', '{"kit":null}', 0, ?, ?)`);
     for (let i = 1; i < MAX_RESTORE_POINTS; i++) ins.run(`filler-${uid}-${i}`, uid, now - i, now + RETENTION_MS);
     outbox = [];
     await expect(api.deleteRecoveryKit()).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 429);
@@ -257,8 +257,8 @@ describe('Retention: soft delete, restore points, purge', () => {
 
   it('deleted files do not count toward the quota, but live + deleted is capped at twice the quota', async () => {
     const { uid } = await signUpWithDocument(uniq('rquota'));
-    getDatabase().prepare(`UPDATE users SET storage_quota_bytes = 3000 WHERE id = ?`).run(uid);
-    getDatabase().prepare(`UPDATE documents SET ciphertext_size = 2500 WHERE owner_id = ?`).run(uid);
+    await getDatabase().prepare(`UPDATE users SET storage_quota_bytes = 3000 WHERE id = ?`).run(uid);
+    await getDatabase().prepare(`UPDATE documents SET ciphertext_size = 2500 WHERE owner_id = ?`).run(uid);
     const upload = async () => {
       const bytes = new TextEncoder().encode('x');
       const enc = await encryptDocument(bytes, { originalName: 'x.txt', mimeType: 'text/plain', size: 1 });
@@ -270,7 +270,7 @@ describe('Retention: soft delete, restore points, purge', () => {
     const [doc] = (await api.listDocuments()).documents;
     await api.deleteDocument(doc.id); // 2500 hidden, 0 live
     const small = await upload(); // fits: live small, total < 6000
-    getDatabase().prepare(`UPDATE documents SET ciphertext_size = 3450 WHERE id = ?`).run(small.id);
+    await getDatabase().prepare(`UPDATE documents SET ciphertext_size = 3450 WHERE id = ?`).run(small.id);
     await api.deleteDocument(small.id); // 5950 hidden: any upload now passes 2x quota (6000)
     await expect(upload()).rejects.toSatisfy((e: unknown) => e instanceof ApiError && e.status === 413 && /Recently deleted/.test(e.message));
     // Restoring must fit the quota for live files.

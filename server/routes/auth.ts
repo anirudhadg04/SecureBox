@@ -1,6 +1,6 @@
 import { Router, Response } from 'express';
-import { getDatabase } from '../db';
-import { generateSecureToken, generateUuid, hashPassword, hashToken, verifyPassword } from '../crypto';
+import { getDatabase } from '../db.js';
+import { generateSecureToken, generateUuid, hashPassword, hashToken, verifyPassword } from '../crypto.js';
 import {
   AuthenticatedRequest,
   createRateLimiter,
@@ -8,10 +8,10 @@ import {
   requireCsrf,
   SESSION_COOKIE_NAME,
   SESSION_MAX_AGE_MS,
-} from '../middleware';
-import { audit } from '../audit';
-import { buildPasswordResetEmail, canSendMail, sendMail } from '../mailer';
-import { notifySecurityEvent } from '../notify';
+} from '../middleware.js';
+import { audit } from '../audit.js';
+import { buildPasswordResetEmail, canSendMail, sendMail } from '../mailer.js';
+import { notifySecurityEvent } from '../notify.js';
 import {
   decoyKdf,
   getKeyParams,
@@ -21,7 +21,8 @@ import {
   parseVaultKeyWrap,
   verifyCredential,
   verifyUserCredential,
-} from '../credentials';
+} from '../credentials.js';
+import { defaultQuotaBytes } from '../retention.js';
 
 export const authRouter = Router();
 
@@ -83,7 +84,7 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
   const db = getDatabase();
 
   // Check unique username and email
-  const existing = db.prepare(`SELECT id FROM users WHERE username = ? OR email = ?`).get(cleanUsername, cleanEmail);
+  const existing = await db.prepare(`SELECT id FROM users WHERE username = ? OR email = ?`).get(cleanUsername, cleanEmail);
   if (existing) {
     // Generic response to prevent account enumeration
     audit(req, { action: 'auth.register', resourceType: 'user', status: 'failure', details: { reason: 'duplicate' } });
@@ -95,11 +96,12 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
     const { hash, salt } = await hashPassword(authKey);
     const userId = generateUuid();
     const now = Date.now();
+    const quotaBytes = defaultQuotaBytes();
 
-    db.prepare(`
-      INSERT INTO users (id, username, email, password_hash, password_salt, role, created_at, updated_at, auth_kdf, vault_key_wrap)
-      VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?, ?)
-    `).run(userId, cleanUsername, cleanEmail, hash, salt, now, now, JSON.stringify(kdf), JSON.stringify(vaultKeyWrap));
+    await db.prepare(`
+      INSERT INTO users (id, username, email, password_hash, password_salt, role, storage_quota_bytes, created_at, updated_at, auth_kdf, vault_key_wrap)
+      VALUES (?, ?, ?, ?, ?, 'user', ?, ?, ?, ?, ?)
+    `).run(userId, cleanUsername, cleanEmail, hash, salt, quotaBytes, now, now, JSON.stringify(kdf), JSON.stringify(vaultKeyWrap));
 
     // Create session
     const sessionToken = generateSecureToken();
@@ -107,7 +109,7 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
     const csrfToken = generateSecureToken();
     const sessionId = generateUuid();
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO sessions (id, user_id, session_token_hash, csrf_token, expires_at, created_at, last_active_at, ip_address, user_agent)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
@@ -131,7 +133,7 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
         username: cleanUsername,
         email: cleanEmail,
         role: 'user',
-        storageQuotaBytes: 104857600,
+        storageQuotaBytes: quotaBytes,
       },
       csrfToken,
       keyParams: { authKdf: kdf, vaultKeyWrap },
@@ -148,17 +150,17 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
  * identifiers get stable decoy parameters, so this does not reveal which accounts exist.
  * Accounts not yet upgraded answer { algorithm: 'legacy' } until their next sign-in.
  */
-authRouter.post('/prelogin', preloginLimiter, (req: AuthenticatedRequest, res: Response): void => {
+authRouter.post('/prelogin', preloginLimiter, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const identifier = typeof req.body?.identifier === 'string' ? req.body.identifier.trim().toLowerCase() : '';
   if (!identifier || identifier.length > 320) {
     res.status(400).json({ error: 'Identifier required.' });
     return;
   }
-  const row = getDatabase()
+  const row = await getDatabase()
     .prepare(`SELECT auth_kdf FROM users WHERE lower(username) = ? OR lower(email) = ?`)
     .get(identifier, identifier) as { auth_kdf: string | null } | undefined;
   if (!row) {
-    res.json({ kdf: decoyKdf(identifier) });
+    res.json({ kdf: await decoyKdf(identifier) });
     return;
   }
   res.json({ kdf: row.auth_kdf ? JSON.parse(row.auth_kdf) : { algorithm: 'legacy' } });
@@ -180,7 +182,7 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
   const db = getDatabase();
 
   try {
-    const user = db.prepare(`
+    const user = await db.prepare(`
       SELECT id, username, email, password_hash, password_salt, role, storage_quota_bytes, auth_kdf, vault_key_wrap
       FROM users
       WHERE lower(username) = ? OR lower(email) = ?
@@ -219,7 +221,7 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
     const sessionId = generateUuid();
     const now = Date.now();
 
-    db.prepare(`
+    await db.prepare(`
       INSERT INTO sessions (id, user_id, session_token_hash, csrf_token, expires_at, created_at, last_active_at, ip_address, user_agent)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     `).run(
@@ -256,10 +258,10 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
 /**
  * POST /api/auth/logout
  */
-authRouter.post('/logout', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+authRouter.post('/logout', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   if (req.sessionId) {
     const db = getDatabase();
-    db.prepare(`DELETE FROM sessions WHERE id = ?`).run(req.sessionId);
+    await db.prepare(`DELETE FROM sessions WHERE id = ?`).run(req.sessionId);
   }
   audit(req, { userId: req.user!.id, action: 'auth.logout', resourceType: 'session', resourceId: req.sessionId ?? null, status: 'success' });
   res.clearCookie(SESSION_COOKIE_NAME, { path: '/' });
@@ -289,8 +291,8 @@ authRouter.post('/verify-password', authLimiter, requireAuth, requireCsrf, async
  * What the browser needs to unlock the vault after a reload. Neither value is secret: the wrap
  * opens only with a key derived in the browser from the password.
  */
-authRouter.get('/key-params', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
-  res.json(getKeyParams(req.user!.id));
+authRouter.get('/key-params', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  res.json(await getKeyParams(req.user!.id));
 });
 
 /**
@@ -308,7 +310,7 @@ authRouter.post('/upgrade-auth', authLimiter, requireAuth, requireCsrf, async (r
     return;
   }
   const db = getDatabase();
-  const row = db.prepare(`SELECT password_hash, password_salt, auth_kdf FROM users WHERE id = ?`).get(userId) as
+  const row = await db.prepare(`SELECT password_hash, password_salt, auth_kdf FROM users WHERE id = ?`).get(userId) as
     | { password_hash: string; password_salt: string; auth_kdf: string | null }
     | undefined;
   if (!row || row.auth_kdf) {
@@ -321,21 +323,21 @@ authRouter.post('/upgrade-auth', authLimiter, requireAuth, requireCsrf, async (r
     return;
   }
   const { hash, salt } = await hashPassword(authKey);
-  const changed = db
+  const changed = (await db
     .prepare(`UPDATE users SET password_hash = ?, password_salt = ?, auth_kdf = ?, updated_at = ? WHERE id = ? AND auth_kdf IS NULL`)
-    .run(hash, salt, JSON.stringify(kdf), Date.now(), userId).changes;
+    .run(hash, salt, JSON.stringify(kdf), Date.now(), userId)).changes;
   if (!changed) {
     res.status(409).json({ error: 'This account already uses the current sign-in method.' });
     return;
   }
   audit(req, { userId, action: 'auth.upgrade', resourceType: 'user', resourceId: userId, status: 'success' });
-  res.json(getKeyParams(userId));
+  res.json(await getKeyParams(userId));
 });
 
 /**
  * GET /api/auth/me
  */
-authRouter.get('/me', (req: AuthenticatedRequest, res: Response): void => {
+authRouter.get('/me', async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   if (!req.user) {
     res.status(401).json({ user: null });
     return;
@@ -349,7 +351,7 @@ authRouter.get('/me', (req: AuthenticatedRequest, res: Response): void => {
 /**
  * POST /api/auth/forgot-password
  */
-authRouter.post('/forgot-password', authLimiter, (req: AuthenticatedRequest, res: Response): void => {
+authRouter.post('/forgot-password', authLimiter, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const { email } = req.body;
   // Always return identical generic success message to prevent account enumeration
   const genericSuccess = 'If an account matches that email, a password reset link has been sent to it.';
@@ -361,7 +363,7 @@ authRouter.post('/forgot-password', authLimiter, (req: AuthenticatedRequest, res
 
   const cleanEmail = email.trim().toLowerCase();
   const db = getDatabase();
-  const user = db.prepare(`SELECT id, email FROM users WHERE lower(email) = ?`).get(cleanEmail) as
+  const user = await db.prepare(`SELECT id, email FROM users WHERE lower(email) = ?`).get(cleanEmail) as
     | { id: string; email: string }
     | undefined;
 
@@ -369,7 +371,7 @@ authRouter.post('/forgot-password', authLimiter, (req: AuthenticatedRequest, res
     const now = Date.now();
 
     // Per-account throttle so the endpoint can't be used to flood someone's inbox from many IPs.
-    const recent = db
+    const recent = await db
       .prepare(`SELECT COUNT(*) AS n FROM password_resets WHERE user_id = ? AND created_at > ?`)
       .get(user.id, now - RESET_THROTTLE_WINDOW_MS) as { n: number };
     if (recent.n >= RESET_THROTTLE_MAX) {
@@ -383,14 +385,14 @@ authRouter.post('/forgot-password', authLimiter, (req: AuthenticatedRequest, res
     const resetId = generateUuid();
     const expiresAt = now + RESET_TOKEN_TTL_MINUTES * 60 * 1000;
 
-    db.transaction(() => {
+    await db.transaction(async (db) => {
       // Only the newest link is valid: retire any earlier unused tokens for this account.
-      db.prepare(`UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0`).run(user.id);
-      db.prepare(`
+      await db.prepare(`UPDATE password_resets SET used = 1 WHERE user_id = ? AND used = 0`).run(user.id);
+      await db.prepare(`
         INSERT INTO password_resets (id, user_id, token_hash, expires_at, used, created_at)
         VALUES (?, ?, ?, ?, 0, ?)
       `).run(resetId, user.id, tokenHash, expiresAt, now);
-    })();
+    });
 
     audit(req, { userId: user.id, action: 'auth.password_reset_request', resourceType: 'user', resourceId: user.id, status: 'success' });
 
@@ -435,7 +437,7 @@ authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest
   const db = getDatabase();
   const now = Date.now();
 
-  const reset = db.prepare(`
+  const reset = await db.prepare(`
     SELECT id, user_id, expires_at, used FROM password_resets WHERE token_hash = ?
   `).get(tokenHash) as { id: string; user_id: string; expires_at: number; used: number } | undefined;
 
@@ -449,18 +451,17 @@ authRouter.post('/reset-password', authLimiter, async (req: AuthenticatedRequest
     const { hash, salt } = await hashPassword(authKey);
 
     // Update credentials, mark token used, invalidate all active sessions
-    const update = db.transaction(() => {
-      db.prepare(`UPDATE users SET password_hash = ?, password_salt = ?, auth_kdf = ?, updated_at = ? WHERE id = ?`).run(
+    await db.transaction(async (db) => {
+      await db.prepare(`UPDATE users SET password_hash = ?, password_salt = ?, auth_kdf = ?, updated_at = ? WHERE id = ?`).run(
         hash,
         salt,
         JSON.stringify(kdf),
         now,
         reset.user_id
       );
-      db.prepare(`UPDATE password_resets SET used = 1 WHERE id = ?`).run(reset.id);
-      db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(reset.user_id);
+      await db.prepare(`UPDATE password_resets SET used = 1 WHERE id = ?`).run(reset.id);
+      await db.prepare(`DELETE FROM sessions WHERE user_id = ?`).run(reset.user_id);
     });
-    update();
     audit(req, { userId: reset.user_id, action: 'auth.password_reset', resourceType: 'user', resourceId: reset.user_id, status: 'success' });
     notifySecurityEvent(reset.user_id, 'password_reset');
 

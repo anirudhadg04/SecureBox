@@ -15,7 +15,8 @@ interface SendDecryptionKeyModalProps {
   plaintextSize?: number;
   formatVersion?: number;
   fileCount?: number;
-  onDocSavedToVault?: (id: string) => void;
+  /** The encrypted file was uploaded to be sent (not into the vault). */
+  onDocUploadedForSharing?: (id: string) => void;
   onClose: () => void;
   onShareCreated?: () => void;
 }
@@ -28,7 +29,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
   plaintextSize,
   formatVersion,
   fileCount,
-  onDocSavedToVault,
+  onDocUploadedForSharing,
   onClose,
   onShareCreated,
 }) => {
@@ -73,7 +74,8 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
     try {
       let activeDocId = docId;
 
-      // Ensure document is persisted in the vault and uploaded to backend storage
+      // Upload the encrypted file for the recipient. It stays out of the vault and is removed
+      // once its share expires (7 days), unless the user also saves it to the vault.
       if (!activeDocId) {
         if (!encryptedSbox) {
           throw new Error('Encrypted document data not found in memory. Please save document to vault first.');
@@ -90,12 +92,11 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
           formatVersion: formatVersion === 2 || formatVersion === 3 ? formatVersion : 1,
           fileCount: fileCount || 1,
           wrappedKeyOwner,
+          purpose: 'share',
         });
 
         activeDocId = uploadRes.id;
-        if (onDocSavedToVault) {
-          onDocSavedToVault(uploadRes.id);
-        }
+        onDocUploadedForSharing?.(uploadRes.id);
       }
 
       const cryptoKey = await parseKeyFromInput(keyHex.trim());
@@ -152,6 +153,7 @@ export const SendDecryptionKeyModal: React.FC<SendDecryptionKeyModalProps> = ({
             <Banner variant="success" title="Decryption Key Delivered">
               The 256-bit AES key for <strong>{documentName}</strong> was wrapped specifically for{' '}
               <strong>@{confirmedRecipient?.username}</strong>. Only their private key can decrypt it.
+              {!docId && ' They can download it for 7 days; after that the encrypted copy is deleted from the server.'}
             </Banner>
             <div style={{ marginTop: '20px', textAlign: 'right' }}>
               <button type="button" className="btn btn-primary" onClick={onClose}>

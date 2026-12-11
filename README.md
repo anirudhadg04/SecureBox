@@ -22,14 +22,18 @@ SecureBox is a full-stack web application designed to give users cryptographic c
 ```
 [ React 18 + Vite UI ]  (Web Crypto API: AES-256-GCM, ECDH P-256, HKDF, SHA-256)
           │
-          │  /api/* (Vite Proxy -> :3001, or uvicorn gateway main.py)
+          │  /api/* (Vite Proxy -> :3001, uvicorn gateway main.py, or a Vercel Function)
           │  HttpOnly SameSite=Strict Cookie + X-SecureBox-CSRF Header
           ▼
 [ Express 5 API Server ] (Auth, Rate Limiting, CSRF, Quota & Access Control)
           │
           ▼
-[ SQLite (WAL) + data/ ] (Users, Sessions, Keypairs, Documents, Shares, Audit Schema)
+[ SQLite / libSQL ] (Users, Sessions, Keypairs, Documents + encrypted 2 MiB chunks, Shares, Audit)
+   local file (WAL)  or  Turso (hosted libSQL) on Vercel
 ```
+
+- **Pure-local by default**: encrypting and decrypting happen entirely in the browser and never touch the server. The server only stores what you choose to keep (your vault) or send.
+- **Storage**: each account has a quota (default **25 MB**, `USER_STORAGE_QUOTA_BYTES`) covering vault files and files being sent. A file uploaded only to be sent is kept out of the vault and deleted once its shares expire (**7 days**, `SHARE_TTL_DAYS`); the sender can choose *Save to Private Vault* to keep it.
 
 ### Key Modules
 - **`src/core/crypto/`**: AES-256-GCM encryption/decryption (`aesGcm.ts`), 256-bit key utilities (`keyUtils.ts`), ECDH P-256 + HKDF-SHA256 key wrapping (`sharingKeyUtils.ts`), and high-level `.sbox` routing (`service.ts`).
@@ -92,7 +96,7 @@ Chunk *i* uses nonce `prefix || uint32 BE(i)` and AAD `header || uint32 BE(i) ||
 
 - **Sharing key rotation**: *My Vault → Key security & recovery → Rotate sharing keys* issues a new ECDH P-256 keypair (`key_version + 1`). Shares you have received are re-wrapped to the new key in your browser, and older key versions are kept (encrypted) so nothing becomes unreadable. New shares to you are issued under the new version.
 - **Recovery kit**: create a single recovery code or split it into *M-of-N* shares (Shamir's Secret Sharing). If you later reset a forgotten password, sign in with the new password, open *Key security & recovery*, and enter the code or any *M* shares. Your vault keys are re-protected under the new password, and a replacement kit is issued.
-- **Large files**: files of any size up to your storage quota are encrypted in chunks and uploaded as a binary stream (`POST /api/documents/upload`).
+- **Large files**: files of any size up to your storage quota are encrypted in chunks and uploaded in 2 MiB pieces (`POST /api/documents/uploads`, then `PUT …/chunks/:seq`, then `POST …/complete`), and downloaded the same way (`GET /api/documents/:id/manifest`, `GET …/chunks/:seq`). Every request stays below serverless body limits (4.5 MB on Vercel). `POST /api/documents/upload` (one streaming request) remains for self-hosted servers.
 
 ---
 
@@ -185,6 +189,30 @@ docker run -d \
 ```
 Then open [http://localhost:8081](http://localhost:8081).
 
+### Deploying for free: Vercel + Turso
+The whole app runs on free tiers: Vercel Hobby serves the frontend and runs the API as one serverless function, and Turso (hosted libSQL) stores the database, including the encrypted file chunks. Vercel Hobby is for non-commercial use.
+
+1. **Create the database** (free: 5 GB storage, 500M row reads, 10M row writes per month):
+   ```bash
+   turso auth signup                 # or: turso auth login
+   turso db create securebox          # pick the region closest to your Vercel functions (default: Washington, D.C. / iad1)
+   turso db show securebox --url      # -> DATABASE_URL (libsql://…)
+   turso db tokens create securebox   # -> DATABASE_AUTH_TOKEN
+   ```
+   The schema is created automatically on first request.
+2. **Import the repository in Vercel** (*Add New → Project*). `vercel.json` sets the build (`npm run build` → `dist/`), routes `/api/*` to `api/index.ts`, adds the security headers, and schedules the daily maintenance cron.
+3. **Set environment variables** (*Project → Settings → Environment Variables*):
+   - `DATABASE_URL`, `DATABASE_AUTH_TOKEN` from step 1
+   - `CRON_SECRET`: a long random string (`node -e "console.log(require('crypto').randomBytes(32).toString('hex'))"`). Vercel sends it to `/api/cron/retention` once a day to expire shares, purge deleted files and clean up unfinished uploads.
+   - `APP_BASE_URL=https://<your-project>.vercel.app` and, optionally, `SMTP_*` for password-reset emails
+   - Optional: `USER_STORAGE_QUOTA_BYTES` (default 25 MB), `SHARE_TTL_DAYS` (default 7)
+4. **Deploy.** Open the site and create an account; `GET /api/health` should return `{"status":"ok"}`.
+
+Notes:
+- Rate limits are counted in the database on Vercel (`RATE_LIMIT_STORE=db`), so they hold across function instances.
+- With the default 25 MB quota, the 5 GB Turso free tier fits about 200 accounts at full quota; most use far less. Raise or lower the quota to taste.
+- Expired shares stop working immediately; the daily cron only reclaims their storage.
+
 ### Deploying (any Docker host: VPS, Render, Railway, Fly.io, etc.)
 1. **Build from the `Dockerfile`.** No build command or start command is needed; the image's `CMD` starts uvicorn.
 2. **Port:** the app listens on `$PORT`. Most platforms inject it automatically; otherwise it defaults to `8081`.
@@ -194,7 +222,7 @@ Then open [http://localhost:8081](http://localhost:8081).
    - `APP_BASE_URL=https://your-domain` (password-reset links)
    - `SMTP_*` for reset emails (see above)
    - `FORWARDED_ALLOW_IPS`: IP/CIDR of the proxy in front of the container, so uvicorn trusts its `X-Forwarded-For` and rate limits see real client IPs. Default `127.0.0.1` (trust nobody external). On PaaS hosts, use the platform's documented proxy range. Avoid `*` unless the container is unreachable except through the proxy.
-6. **Single instance only:** SQLite and on-disk vault storage mean one replica. Don't scale horizontally.
+6. **Single instance only** with the default local SQLite file. To run several replicas, set `DATABASE_URL`/`DATABASE_AUTH_TOKEN` to a Turso database and `RATE_LIMIT_STORE=db`.
 7. **Health check path:** `/api/health`.
 
 > **HTTPS Required in Production:** `NODE_ENV=production` enables `Secure` session cookies, and browser `window.crypto.subtle` requires a secure context (`https://` or `localhost`). Place SecureBox behind an HTTPS reverse proxy (Nginx, Caddy, Cloudflare, etc.). Set `COOKIE_SECURE=false` only if testing temporarily over plain HTTP on a non-localhost LAN IP.

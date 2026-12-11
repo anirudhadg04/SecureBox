@@ -79,7 +79,7 @@ describe('v2 credentials (real AuthContext + live server)', () => {
     for (const { url, body } of bodies) expect(body, url).not.toContain(PASSWORD);
 
     // The server stores a hash of authKey; it cannot test password guesses against it without Argon2id.
-    const row = getDatabase().prepare(`SELECT password_hash, password_salt, auth_kdf, vault_key_wrap FROM users WHERE username = ?`).get(name) as {
+    const row = await getDatabase().prepare(`SELECT password_hash, password_salt, auth_kdf, vault_key_wrap FROM users WHERE username = ?`).get(name) as {
       password_hash: string; password_salt: string; auth_kdf: string; vault_key_wrap: string;
     };
     expect(await verifyPassword(PASSWORD, row.password_salt, row.password_hash)).toBe(false);
@@ -98,7 +98,7 @@ describe('v2 credentials (real AuthContext + live server)', () => {
     const uid = crypto.randomUUID();
     const now = Date.now();
     const { hash, salt } = await hashPassword(PASSWORD);
-    getDatabase()
+    await getDatabase()
       .prepare(`INSERT INTO users (id, username, email, password_hash, password_salt, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)`)
       .run(uid, name, `${name}@test.example`, hash, salt, now, now);
 
@@ -150,7 +150,7 @@ describe('v2 credentials (real AuthContext + live server)', () => {
       '/api/auth/upgrade-auth',
     ]);
 
-    const row = getDatabase().prepare(`SELECT auth_kdf, vault_key_wrap FROM users WHERE id = ?`).get(uid) as { auth_kdf: string | null; vault_key_wrap: string | null };
+    const row = await getDatabase().prepare(`SELECT auth_kdf, vault_key_wrap FROM users WHERE id = ?`).get(uid) as { auth_kdf: string | null; vault_key_wrap: string | null };
     expect(row.auth_kdf).not.toBeNull();
     expect(row.vault_key_wrap).not.toBeNull();
 
@@ -212,6 +212,6 @@ describe('v2 credentials (real AuthContext + live server)', () => {
     expect(res.status).toBe(400);
     const badKey = await post('/api/auth/register', { ...registrationBody(name, `${name}@test.example`, reg), authKey: 'not-hex' });
     expect(badKey.status).toBe(400);
-    expect(getDatabase().prepare(`SELECT 1 FROM users WHERE username = ?`).get(name)).toBeUndefined();
+    expect(await getDatabase().prepare(`SELECT 1 FROM users WHERE username = ?`).get(name)).toBeUndefined();
   });
 });

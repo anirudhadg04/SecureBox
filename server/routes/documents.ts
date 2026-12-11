@@ -1,152 +1,32 @@
-import { Router, Response } from 'express';
+import express, { Router, Response } from 'express';
 import crypto from 'crypto';
-import fs from 'fs';
-import path from 'path';
 import { Transform } from 'stream';
-import { getDatabase } from '../db';
-import { generateUuid, isValidKekEnvelopePayload } from '../crypto';
-import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware';
-import { audit } from '../audit';
-import { getStorageDir, resolveStoragePath } from '../storage';
-import { hiddenBytes, LIVE_DOC, liveBytes, quotaError, RETENTION_MS } from '../retention';
+import { getDatabase, type Db } from '../db.js';
+import { generateUuid, isValidKekEnvelopePayload } from '../crypto.js';
+import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware.js';
+import { audit } from '../audit.js';
+import { activeShare, hiddenBytes, LIVE_DOC, liveBytes, quotaError, RETENTION_MS } from '../retention.js';
+import {
+  CHUNK_SIZE,
+  ChunkWriter,
+  chunkCount,
+  DB_STORAGE,
+  deleteChunks,
+  hashStoredChunks,
+  putChunk,
+  readChunk,
+  type StoredDoc,
+} from '../blobstore.js';
 
 export const documentsRouter = Router();
 
 // Re-exported for existing importers; the helpers live in ../storage.
-export { getStorageDir, resolveStoragePath } from '../storage';
-
-/**
- * GET /api/documents
- * Lists all documents belonging to the authenticated user.
- */
-documentsRouter.get('/', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
-  const userId = req.user!.id;
-  const db = getDatabase();
-
-  const docs = db.prepare(`
-    SELECT 
-      d.id, d.name, d.ciphertext_size, d.plaintext_size, d.mime_type, d.format_version,
-      d.file_count, d.sha256_ciphertext, d.wrapped_key_owner, d.created_at, d.updated_at,
-      (SELECT COUNT(*) FROM document_shares s WHERE s.document_id = d.id AND s.status = 'active') AS active_shares_count
-    FROM documents d
-    WHERE d.owner_id = ? AND ${LIVE_DOC}
-    ORDER BY d.created_at DESC
-  `).all(userId);
-
-  res.json({
-    documents: docs,
-    usageBytes: liveBytes(db, userId),
-    quotaBytes: req.user!.storageQuotaBytes,
-    /** Recently deleted and archived files: not counted in usageBytes, removed after 7 days. */
-    hiddenBytes: hiddenBytes(db, userId),
-  });
-});
-
-/**
- * POST /api/documents
- * Ingests an encrypted .sbox file into the user's private vault.
- * Expects JSON payload with:
- * - name: string
- * - ciphertextBase64: string (the encrypted .sbox bytes)
- * - plaintextSize: number
- * - mimeType: string
- * - formatVersion: 1 | 2
- * - fileCount: number
- * - sha256Ciphertext: string
- * - wrappedKeyOwner: string
- */
-documentsRouter.post('/', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
-  const userId = req.user!.id;
-  const {
-    name,
-    ciphertextBase64,
-    plaintextSize,
-    mimeType,
-    formatVersion,
-    fileCount = 1,
-    sha256Ciphertext,
-    wrappedKeyOwner,
-  } = req.body;
-
-  if (!name || typeof name !== 'string') {
-    res.status(400).json({ error: 'Valid document name required.' });
-    return;
-  }
-  if (!ciphertextBase64 || typeof ciphertextBase64 !== 'string') {
-    res.status(400).json({ error: 'Encrypted ciphertext payload required.' });
-    return;
-  }
-  if (!isValidKekEnvelopePayload(wrappedKeyOwner)) {
-    res.status(400).json({ error: 'Document key must be wrapped in a valid client-side KEK envelope.' });
-    return;
-  }
-
-  // Decode buffer
-  let cipherBuffer: Buffer;
-  try {
-    cipherBuffer = Buffer.from(ciphertextBase64, 'base64');
-  } catch {
-    res.status(400).json({ error: 'Invalid base64 payload.' });
-    return;
-  }
-
-  const ciphertextSize = cipherBuffer.length;
-  const db = getDatabase();
-
-  // Storage quota check
-  const overQuota = quotaError(db, userId, req.user!.storageQuotaBytes, ciphertextSize);
-  if (overQuota) {
-    audit(req, { userId, action: 'document.upload', resourceType: 'document', status: 'denied', details: { reason: 'quota_exceeded', sizeBytes: ciphertextSize } });
-    res.status(413).json({ error: overQuota });
-    return;
-  }
-
-  // Save to disk
-  const docId = generateUuid();
-  const storageDir = getStorageDir();
-  const filePath = path.join(storageDir, `${docId}.sbox`);
-
-  try {
-    fs.writeFileSync(filePath, cipherBuffer);
-  } catch {
-    audit(req, { userId, action: 'document.upload', resourceType: 'document', resourceId: docId, status: 'failure', details: { reason: 'storage_write_failed' } });
-    res.status(500).json({ error: 'Failed to write document to vault storage.' });
-    return;
-  }
-
-  const now = Date.now();
-  db.prepare(`
-    INSERT INTO documents (
-      id, owner_id, name, ciphertext_size, plaintext_size, mime_type, format_version,
-      file_count, storage_path, sha256_ciphertext, wrapped_key_owner, created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-  `).run(
-    docId,
-    userId,
-    name.trim(),
-    ciphertextSize,
-    Number.isSafeInteger(plaintextSize) ? plaintextSize : ciphertextSize,
-    mimeType || 'application/octet-stream',
-    [1, 2, 3].includes(formatVersion) ? formatVersion : 1,
-    fileCount,
-    filePath.replace(/\\/g, '/'),
-    sha256Ciphertext || '',
-    wrappedKeyOwner,
-    now,
-    now
-  );
-  audit(req, { userId, action: 'document.upload', resourceType: 'document', resourceId: docId, status: 'success', details: { sizeBytes: ciphertextSize, formatVersion: formatVersion === 2 ? 2 : 1, fileCount } });
-
-  res.status(201).json({
-    id: docId,
-    name: name.trim(),
-    ciphertextSize,
-    formatVersion,
-    createdAt: now,
-  });
-});
+export { getStorageDir, resolveStoragePath } from '../storage.js';
 
 const SBOX_MAGIC = Buffer.from('SBOX', 'ascii');
+
+/** Chunked uploads one account may have in flight at once. */
+const MAX_PENDING_UPLOADS = 3;
 
 class UploadAbort extends Error {
   constructor(public readonly status: number, public readonly reason: string, message: string) {
@@ -154,17 +34,169 @@ class UploadAbort extends Error {
   }
 }
 
-/**
- * Best-effort removal of an upload temp file. On Windows the write stream may still hold the
- * handle for a moment after a failed pipeline, so retry briefly and never throw.
- */
-async function removeQuietly(file: string): Promise<void> {
-  try {
-    await fs.promises.rm(file, { force: true, maxRetries: 10, retryDelay: 50 });
-  } catch (err) {
-    console.error('[SecureBox] Could not remove temporary upload file:', path.basename(file), err instanceof Error ? err.message : err);
-  }
+interface UploadMeta {
+  name: string;
+  wrappedKeyOwner: string;
+  plaintextSize: number;
+  formatVersion: 1 | 2 | 3;
+  fileCount: number;
+  mimeType: string;
+  /** Uploaded only to be sent: hidden from the vault, removed once no share is active. */
+  shareOnly: boolean;
 }
+
+/** Validates upload metadata (from JSON or headers). Throws UploadAbort(400) on bad input. */
+function parseUploadMeta(raw: {
+  name: unknown;
+  wrappedKeyOwner: unknown;
+  plaintextSize: unknown;
+  formatVersion: unknown;
+  fileCount?: unknown;
+  mimeType?: unknown;
+  purpose?: unknown;
+}): UploadMeta {
+  const name = typeof raw.name === 'string' ? raw.name.trim() : '';
+  if (!name || name.length > 255) throw new UploadAbort(400, 'bad_name', 'Valid document name required.');
+  if (!isValidKekEnvelopePayload(raw.wrappedKeyOwner)) {
+    throw new UploadAbort(400, 'invalid_envelope', 'Document key must be wrapped in a valid client-side KEK envelope.');
+  }
+  const plaintextSize = Number(raw.plaintextSize);
+  const formatVersion = Number(raw.formatVersion);
+  const fileCount = Number(raw.fileCount ?? 1);
+  if (!Number.isSafeInteger(plaintextSize) || plaintextSize < 0) throw new UploadAbort(400, 'bad_size', 'Invalid plaintext size.');
+  if (![1, 2, 3].includes(formatVersion)) throw new UploadAbort(400, 'bad_format', 'Unsupported .sbox format version.');
+  if (!Number.isSafeInteger(fileCount) || fileCount < 1) throw new UploadAbort(400, 'bad_file_count', 'Invalid file count.');
+  const mimeType = (typeof raw.mimeType === 'string' && raw.mimeType ? raw.mimeType : 'application/octet-stream').slice(0, 255);
+  if (raw.purpose !== undefined && raw.purpose !== 'vault' && raw.purpose !== 'share') {
+    throw new UploadAbort(400, 'bad_purpose', 'Invalid upload purpose.');
+  }
+  return {
+    name,
+    wrappedKeyOwner: raw.wrappedKeyOwner as string,
+    plaintextSize,
+    formatVersion: formatVersion as 1 | 2 | 3,
+    fileCount,
+    mimeType,
+    shareOnly: raw.purpose === 'share',
+  };
+}
+
+/** Bytes still free for this user: under the quota, and under 2x quota counting hidden files. */
+async function remainingBytes(db: Db, userId: string, quota: number): Promise<number> {
+  const live = await liveBytes(db, userId);
+  const reserved = (
+    (await db.prepare(`SELECT COALESCE(SUM(total_size), 0) AS n FROM pending_uploads WHERE owner_id = ?`).get(userId)) as { n: number }
+  ).n;
+  return Math.min(quota - live, 2 * quota - live - (await hiddenBytes(db, userId))) - reserved;
+}
+
+/** Inserts the document row once its bytes are stored. Returns false if it no longer fits the quota. */
+async function commitDocument(
+  db: Db,
+  req: AuthenticatedRequest,
+  docId: string,
+  meta: UploadMeta,
+  size: number,
+  sha256: string
+): Promise<{ committed: boolean; createdAt: number }> {
+  const userId = req.user!.id;
+  const now = Date.now();
+  // Re-check quota at commit time so concurrent uploads cannot jointly overshoot it.
+  const committed = await db.transaction(async (tx) => {
+    if (await quotaError(tx, userId, req.user!.storageQuotaBytes, size)) return false;
+    await tx
+      .prepare(`
+        INSERT INTO documents (
+          id, owner_id, name, ciphertext_size, plaintext_size, mime_type, format_version,
+          file_count, storage_path, sha256_ciphertext, wrapped_key_owner, created_at, updated_at, share_only
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `)
+      .run(docId, userId, meta.name, size, meta.plaintextSize, meta.mimeType, meta.formatVersion, meta.fileCount, DB_STORAGE, sha256, meta.wrappedKeyOwner, now, now, meta.shareOnly ? 1 : 0);
+    return true;
+  });
+  return { committed, createdAt: now };
+}
+
+function sendUploadError(req: AuthenticatedRequest, res: Response, err: unknown, transport: string): void {
+  const abort = err instanceof UploadAbort ? err : null;
+  void audit(req, {
+    userId: req.user!.id,
+    action: 'document.upload',
+    resourceType: 'document',
+    status: abort?.status === 413 ? 'denied' : 'failure',
+    details: { reason: abort?.reason ?? 'server_error', transport },
+  });
+  if (res.headersSent) return;
+  if (abort) {
+    res.status(abort.status).json({ error: abort.message });
+    return;
+  }
+  console.error('[SecureBox] Upload failed:', err instanceof Error ? err.message : err);
+  res.status(500).json({ error: 'Failed to store document upload.' });
+}
+
+/**
+ * GET /api/documents
+ * Lists the vault (documents uploaded only to be sent are not part of it, but count as usage).
+ */
+documentsRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const db = getDatabase();
+
+  const docs = await db
+    .prepare(`
+      SELECT
+        d.id, d.name, d.ciphertext_size, d.plaintext_size, d.mime_type, d.format_version,
+        d.file_count, d.sha256_ciphertext, d.wrapped_key_owner, d.created_at, d.updated_at,
+        (SELECT COUNT(*) FROM document_shares s WHERE s.document_id = d.id AND ${activeShare('s')}) AS active_shares_count
+      FROM documents d
+      WHERE d.owner_id = ? AND ${LIVE_DOC} AND d.share_only = 0
+      ORDER BY d.created_at DESC
+    `)
+    .all(userId);
+
+  res.json({
+    documents: docs,
+    usageBytes: await liveBytes(db, userId),
+    quotaBytes: req.user!.storageQuotaBytes,
+    /** Recently deleted and archived files: not counted in usageBytes, removed after 7 days. */
+    hiddenBytes: await hiddenBytes(db, userId),
+  });
+});
+
+/**
+ * POST /api/documents   (legacy JSON upload, base64 ciphertext; kept for older clients)
+ */
+documentsRouter.post('/', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const docId = generateUuid();
+  const db = getDatabase();
+  try {
+    const { ciphertextBase64, sha256Ciphertext: _ignored, ...rest } = req.body ?? {};
+    if (!ciphertextBase64 || typeof ciphertextBase64 !== 'string') {
+      throw new UploadAbort(400, 'bad_payload', 'Encrypted ciphertext payload required.');
+    }
+    const meta = parseUploadMeta({ ...rest, plaintextSize: rest.plaintextSize ?? 0, formatVersion: [1, 2, 3].includes(rest.formatVersion) ? rest.formatVersion : 1 });
+    const cipherBuffer = Buffer.from(ciphertextBase64, 'base64');
+    const overQuota = await quotaError(db, userId, req.user!.storageQuotaBytes, cipherBuffer.length);
+    if (overQuota) throw new UploadAbort(413, 'quota_exceeded', overQuota);
+
+    const writer = new ChunkWriter(db, docId);
+    await writer.push(cipherBuffer);
+    await writer.finish();
+    const sha = crypto.createHash('sha256').update(cipherBuffer).digest('hex');
+    const { committed, createdAt } = await commitDocument(db, req, docId, meta, cipherBuffer.length, sha);
+    if (!committed) {
+      await deleteChunks(db, docId);
+      throw new UploadAbort(413, 'quota_exceeded', 'Storage quota exceeded. Please free up space before uploading.');
+    }
+    void audit(req, { userId, action: 'document.upload', resourceType: 'document', resourceId: docId, status: 'success', details: { sizeBytes: cipherBuffer.length, formatVersion: meta.formatVersion, fileCount: meta.fileCount } });
+    res.status(201).json({ id: docId, name: meta.name, ciphertextSize: cipherBuffer.length, formatVersion: meta.formatVersion, createdAt });
+  } catch (err) {
+    await deleteChunks(db, docId).catch(() => {});
+    sendUploadError(req, res, err, 'json');
+  }
+});
 
 function headerString(req: AuthenticatedRequest, name: string): string | undefined {
   const v = req.headers[name];
@@ -173,67 +205,61 @@ function headerString(req: AuthenticatedRequest, name: string): string | undefin
 
 /**
  * POST /api/documents/upload
- * Streaming binary upload for .sbox artifacts of any size up to the caller's remaining quota.
- * The request body is the raw ciphertext (Content-Type: application/octet-stream); it is written
- * straight to disk, never buffered or base64-encoded, and its SHA-256 is computed server-side as
- * it streams. Metadata travels in headers:
+ * Streaming binary upload in one request (fine on a server with no body limit; serverless hosts
+ * cap bodies at ~4.5 MB, so the web app uses the chunked /uploads flow below). The body is the raw
+ * ciphertext; it is stored in chunks as it streams and hashed server-side. Metadata in headers:
  *   X-SecureBox-Name            URI-encoded document name
  *   X-SecureBox-Wrapped-Key     base64url(KEK envelope JSON)
  *   X-SecureBox-Plaintext-Size  integer
  *   X-SecureBox-Format-Version  1 | 2 | 3
  *   X-SecureBox-File-Count      integer (optional, default 1)
  *   X-SecureBox-Mime            MIME type (optional)
+ *   X-SecureBox-Purpose         'vault' (default) | 'share'
  */
 documentsRouter.post('/upload', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const docId = generateUuid();
-  const storageDir = getStorageDir();
-  const finalPath = path.join(storageDir, `${docId}.sbox`);
-  const partPath = `${finalPath}.part`;
+  const db = getDatabase();
 
   try {
     if (!(req.headers['content-type'] || '').toLowerCase().startsWith('application/octet-stream')) {
       throw new UploadAbort(415, 'bad_content_type', 'Upload body must be application/octet-stream.');
     }
-
-    let name: string;
+    let name = '';
     try {
-      name = decodeURIComponent(headerString(req, 'x-securebox-name') ?? '').trim();
+      name = decodeURIComponent(headerString(req, 'x-securebox-name') ?? '');
     } catch {
       throw new UploadAbort(400, 'bad_name', 'Valid document name required.');
     }
-    if (!name || name.length > 255) throw new UploadAbort(400, 'bad_name', 'Valid document name required.');
-
     let wrappedKeyOwner = '';
     try {
       wrappedKeyOwner = Buffer.from(headerString(req, 'x-securebox-wrapped-key') ?? '', 'base64url').toString('utf8');
     } catch {
       /* validated below */
     }
-    if (!isValidKekEnvelopePayload(wrappedKeyOwner)) {
-      throw new UploadAbort(400, 'invalid_envelope', 'Document key must be wrapped in a valid client-side KEK envelope.');
-    }
+    const meta = parseUploadMeta({
+      name,
+      wrappedKeyOwner,
+      plaintextSize: headerString(req, 'x-securebox-plaintext-size'),
+      formatVersion: headerString(req, 'x-securebox-format-version'),
+      fileCount: headerString(req, 'x-securebox-file-count') ?? '1',
+      mimeType: headerString(req, 'x-securebox-mime'),
+      purpose: headerString(req, 'x-securebox-purpose'),
+    });
 
-    const plaintextSize = Number(headerString(req, 'x-securebox-plaintext-size'));
-    const formatVersion = Number(headerString(req, 'x-securebox-format-version'));
-    const fileCount = Number(headerString(req, 'x-securebox-file-count') ?? '1');
-    const mimeType = (headerString(req, 'x-securebox-mime') || 'application/octet-stream').slice(0, 255);
-    if (!Number.isSafeInteger(plaintextSize) || plaintextSize < 0) throw new UploadAbort(400, 'bad_size', 'Invalid plaintext size.');
-    if (![1, 2, 3].includes(formatVersion)) throw new UploadAbort(400, 'bad_format', 'Unsupported .sbox format version.');
-    if (!Number.isSafeInteger(fileCount) || fileCount < 1) throw new UploadAbort(400, 'bad_file_count', 'Invalid file count.');
-
-    const db = getDatabase();
-    const quota = req.user!.storageQuotaBytes;
-    const live = liveBytes(db, userId);
-    // Room left under both limits: the quota for live files, and 2x quota including hidden ones.
-    const remaining = Math.min(quota - live, 2 * quota - live - hiddenBytes(db, userId));
+    const remaining = await remainingBytes(db, userId, req.user!.storageQuotaBytes);
     const declared = Number(req.headers['content-length']);
     if (Number.isFinite(declared) && declared > remaining) {
-      throw new UploadAbort(413, 'quota_exceeded', quotaError(db, userId, quota, declared) ?? 'Storage quota exceeded. Please free up space before uploading.');
+      throw new UploadAbort(
+        413,
+        'quota_exceeded',
+        (await quotaError(db, userId, req.user!.storageQuotaBytes, declared)) ?? 'Storage quota exceeded. Please free up space before uploading.'
+      );
     }
 
-    // Count, cap, hash and sniff the stream as it passes through to disk.
+    // Count, cap, hash and sniff the stream as it passes through to the chunk store.
     const hash = crypto.createHash('sha256');
+    const writer = new ChunkWriter(db, docId);
     let received = 0;
     const head: Buffer[] = [];
     const meter = new Transform({
@@ -245,126 +271,281 @@ documentsRouter.post('/upload', requireAuth, requireCsrf, async (req: Authentica
         }
         if (received - chunk.length < SBOX_MAGIC.length) head.push(chunk);
         hash.update(chunk);
-        cb(null, chunk);
+        writer.push(chunk).then(() => cb(), cb);
       },
     });
 
     // Piped by hand rather than with stream.pipeline: pipeline destroys the request (and its
     // socket) on error, which would prevent the 413/400 response from ever reaching the client.
     await new Promise<void>((resolve, reject) => {
-      const out = fs.createWriteStream(partPath, { flags: 'wx' });
       let settled = false;
       const fail = (e: unknown) => {
         if (settled) return;
         settled = true;
         req.unpipe(meter);
-        meter.unpipe(out);
-        out.destroy();
         reject(e);
       };
       meter.on('error', fail);
-      out.on('error', fail);
       req.on('error', fail);
       req.on('aborted', () => fail(new UploadAbort(400, 'client_aborted', 'Upload was interrupted.')));
-      out.on('finish', () => {
+      meter.on('finish', () => {
         if (!settled) {
           settled = true;
           resolve();
         }
       });
-      req.pipe(meter).pipe(out);
+      req.pipe(meter);
+      meter.resume();
     });
+    await writer.finish();
 
     if (received < SBOX_MAGIC.length || !Buffer.concat(head).subarray(0, SBOX_MAGIC.length).equals(SBOX_MAGIC)) {
       throw new UploadAbort(400, 'not_sbox', 'Uploaded file is not a SecureBox .sbox artifact.');
     }
 
-    fs.renameSync(partPath, finalPath);
-    const now = Date.now();
-    // Re-check quota at commit time so concurrent uploads cannot jointly overshoot it.
-    const committed = db.transaction((): boolean => {
-      if (quotaError(db, userId, req.user!.storageQuotaBytes, received)) return false;
-      db.prepare(`
-        INSERT INTO documents (
-          id, owner_id, name, ciphertext_size, plaintext_size, mime_type, format_version,
-          file_count, storage_path, sha256_ciphertext, wrapped_key_owner, created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(docId, userId, name, received, plaintextSize, mimeType, formatVersion, fileCount, finalPath.replace(/\\/g, '/'), hash.digest('hex'), wrappedKeyOwner, now, now);
-      return true;
-    })();
-    if (!committed) {
-      await removeQuietly(finalPath);
-      throw new UploadAbort(413, 'quota_exceeded', 'Storage quota exceeded. Please free up space before uploading.');
-    }
+    const { committed, createdAt } = await commitDocument(db, req, docId, meta, received, hash.digest('hex'));
+    if (!committed) throw new UploadAbort(413, 'quota_exceeded', 'Storage quota exceeded. Please free up space before uploading.');
 
-    audit(req, { userId, action: 'document.upload', resourceType: 'document', resourceId: docId, status: 'success', details: { sizeBytes: received, formatVersion, fileCount, transport: 'binary' } });
-    res.status(201).json({ id: docId, name, ciphertextSize: received, formatVersion, createdAt: now });
+    void audit(req, { userId, action: 'document.upload', resourceType: 'document', resourceId: docId, status: 'success', details: { sizeBytes: received, formatVersion: meta.formatVersion, fileCount: meta.fileCount, transport: 'binary' } });
+    res.status(201).json({ id: docId, name: meta.name, ciphertextSize: received, formatVersion: meta.formatVersion, createdAt });
   } catch (err) {
-    await removeQuietly(partPath);
+    await deleteChunks(db, docId).catch(() => {});
     const abort = err instanceof UploadAbort ? err : null;
-    audit(req, { userId, action: 'document.upload', resourceType: 'document', status: abort?.status === 413 ? 'denied' : 'failure', details: { reason: abort?.reason ?? 'stream_error', transport: 'binary' } });
-    if (res.headersSent) return;
-    if (abort) {
-      // Stop reading an oversized or invalid body, but let the response reach the client first.
+    if (abort && !res.headersSent) {
       // Reply, then discard whatever the client is still sending; Connection: close ends the socket.
-      res.status(abort.status).set('Connection', 'close').json({ error: abort.message });
+      res.set('Connection', 'close');
+      sendUploadError(req, res, err, 'binary');
       req.resume();
       return;
     }
-    res.status(500).json({ error: 'Failed to store document upload.' });
+    sendUploadError(req, res, err, 'binary');
   }
 });
 
 /**
- * GET /api/documents/:id/download
- * Downloads the encrypted .sbox ciphertext artifact for client decryption.
+ * POST /api/documents/uploads   { name, wrappedKeyOwner, plaintextSize, formatVersion, fileCount?,
+ *                                 mimeType?, purpose?: 'vault' | 'share', totalSize }
+ * Starts a chunked upload: every request stays under serverless body limits. Reserves totalSize
+ * against the quota. Returns { uploadId, chunkSize }; then PUT each chunk and POST complete.
  */
-documentsRouter.get('/:id/download', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+documentsRouter.post('/uploads', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const db = getDatabase();
+  try {
+    const meta = parseUploadMeta(req.body ?? {});
+    const totalSize = Number(req.body?.totalSize);
+    if (!Number.isSafeInteger(totalSize) || totalSize < SBOX_MAGIC.length) {
+      throw new UploadAbort(400, 'bad_size', 'Invalid upload size.');
+    }
+    const uploadId = generateUuid();
+    await db.transaction(async (tx) => {
+      const { n } = (await tx.prepare(`SELECT COUNT(*) AS n FROM pending_uploads WHERE owner_id = ?`).get(userId)) as { n: number };
+      if (n >= MAX_PENDING_UPLOADS) throw new UploadAbort(429, 'too_many_uploads', 'Too many uploads in progress. Wait for them to finish.');
+      if (totalSize > (await remainingBytes(tx, userId, req.user!.storageQuotaBytes))) {
+        throw new UploadAbort(
+          413,
+          'quota_exceeded',
+          (await quotaError(tx, userId, req.user!.storageQuotaBytes, totalSize)) ?? 'Storage quota exceeded. Please free up space before uploading.'
+        );
+      }
+      await tx
+        .prepare(`INSERT INTO pending_uploads (id, owner_id, meta, total_size, received, next_seq, created_at) VALUES (?, ?, ?, ?, 0, 0, ?)`)
+        .run(uploadId, userId, JSON.stringify(meta), totalSize, Date.now());
+    });
+    res.status(201).json({ uploadId, chunkSize: CHUNK_SIZE, chunkCount: chunkCount(totalSize) });
+  } catch (err) {
+    sendUploadError(req, res, err, 'chunked');
+  }
+});
+
+/**
+ * PUT /api/documents/uploads/:id/chunks/:seq   (body: raw chunk, application/octet-stream)
+ * Chunks arrive in order; each but the last is exactly chunkSize bytes. Re-sending the last
+ * accepted chunk (e.g. after a network retry) succeeds without storing it twice.
+ */
+documentsRouter.put(
+  '/uploads/:id/chunks/:seq',
+  requireAuth,
+  requireCsrf,
+  express.raw({ type: 'application/octet-stream', limit: CHUNK_SIZE + 1024 }),
+  async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+    const userId = req.user!.id;
+    const uploadId = String(req.params.id);
+    const seq = Number(req.params.seq);
+    const db = getDatabase();
+    try {
+      const body = Buffer.isBuffer(req.body) ? req.body : null;
+      if (!body || body.length === 0) throw new UploadAbort(400, 'bad_chunk', 'Chunk body must be non-empty application/octet-stream.');
+      if (!Number.isSafeInteger(seq) || seq < 0) throw new UploadAbort(400, 'bad_chunk', 'Invalid chunk number.');
+
+      const result = await db.transaction(async (tx) => {
+        const up = (await tx.prepare(`SELECT total_size, received, next_seq FROM pending_uploads WHERE id = ? AND owner_id = ?`).get(uploadId, userId)) as
+          | { total_size: number; received: number; next_seq: number }
+          | undefined;
+        if (!up) throw new UploadAbort(404, 'unknown_upload', 'Upload not found or expired.');
+
+        if (seq < up.next_seq) {
+          const prev = (await tx.prepare(`SELECT length(data) AS n FROM document_chunks WHERE document_id = ? AND seq = ?`).get(uploadId, seq)) as { n: number } | undefined;
+          if (prev && prev.n === body.length) return { received: up.received, duplicate: true };
+          throw new UploadAbort(409, 'chunk_conflict', 'That chunk was already received with different content.');
+        }
+        if (seq !== up.next_seq) throw new UploadAbort(409, 'out_of_order', `Expected chunk ${up.next_seq}.`);
+
+        const after = up.received + body.length;
+        if (after > up.total_size) throw new UploadAbort(400, 'too_large', 'Chunk exceeds the declared upload size.');
+        if (after < up.total_size && body.length !== CHUNK_SIZE) {
+          throw new UploadAbort(400, 'bad_chunk_size', `Every chunk but the last must be ${CHUNK_SIZE} bytes.`);
+        }
+        if (seq === 0 && !body.subarray(0, SBOX_MAGIC.length).equals(SBOX_MAGIC)) {
+          throw new UploadAbort(400, 'not_sbox', 'Uploaded file is not a SecureBox .sbox artifact.');
+        }
+        await putChunk(tx, uploadId, seq, body);
+        await tx.prepare(`UPDATE pending_uploads SET received = ?, next_seq = ? WHERE id = ?`).run(after, seq + 1, uploadId);
+        return { received: after, duplicate: false };
+      });
+      res.json(result);
+    } catch (err) {
+      sendUploadError(req, res, err, 'chunked');
+    }
+  }
+);
+
+/**
+ * POST /api/documents/uploads/:id/complete
+ * Verifies every byte arrived, hashes the stored chunks and turns the upload into a document.
+ */
+documentsRouter.post('/uploads/:id/complete', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const uploadId = String(req.params.id);
+  const db = getDatabase();
+  try {
+    const up = (await db.prepare(`SELECT meta, total_size, received FROM pending_uploads WHERE id = ? AND owner_id = ?`).get(uploadId, userId)) as
+      | { meta: string; total_size: number; received: number }
+      | undefined;
+    if (!up) throw new UploadAbort(404, 'unknown_upload', 'Upload not found or expired.');
+    if (up.received !== up.total_size) throw new UploadAbort(400, 'incomplete', 'Upload is incomplete.');
+
+    const meta = JSON.parse(up.meta) as UploadMeta;
+    const sha = await hashStoredChunks(db, uploadId, chunkCount(up.total_size));
+    const { committed, createdAt } = await commitDocument(db, req, uploadId, meta, up.total_size, sha);
+    await db.prepare(`DELETE FROM pending_uploads WHERE id = ?`).run(uploadId);
+    if (!committed) {
+      await deleteChunks(db, uploadId);
+      throw new UploadAbort(413, 'quota_exceeded', 'Storage quota exceeded. Please free up space before uploading.');
+    }
+    void audit(req, { userId, action: 'document.upload', resourceType: 'document', resourceId: uploadId, status: 'success', details: { sizeBytes: up.total_size, formatVersion: meta.formatVersion, fileCount: meta.fileCount, transport: 'chunked', shareOnly: meta.shareOnly } });
+    res.status(201).json({ id: uploadId, name: meta.name, ciphertextSize: up.total_size, formatVersion: meta.formatVersion, createdAt });
+  } catch (err) {
+    sendUploadError(req, res, err, 'chunked');
+  }
+});
+
+/** A document the caller may read: their own, or one shared with them through a usable share. */
+async function findReadableDoc(db: Db, docId: string, userId: string): Promise<(StoredDoc & { name: string; owner_id: string }) | undefined> {
+  return (await db
+    .prepare(`
+      SELECT d.id, d.name, d.storage_path, d.ciphertext_size, d.owner_id
+      FROM documents d
+      WHERE d.id = ? AND ${LIVE_DOC} AND (
+        d.owner_id = ? OR
+        EXISTS (SELECT 1 FROM document_shares s WHERE s.document_id = d.id AND s.recipient_id = ? AND s.archive_id IS NULL AND ${activeShare('s')})
+      )
+    `)
+    .get(docId, userId, userId)) as (StoredDoc & { name: string; owner_id: string }) | undefined;
+}
+
+/**
+ * GET /api/documents/:id/manifest -> { size, chunkSize, chunkCount }
+ * First step of a chunked download (each chunk response stays under serverless limits).
+ */
+documentsRouter.get('/:id/manifest', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const docId = String(req.params.id);
-  const db = getDatabase();
-
-  // Object-level authorization: owner OR active share recipient
-  const doc = db.prepare(`
-    SELECT d.id, d.name, d.storage_path, d.wrapped_key_owner, d.owner_id
-    FROM documents d
-    WHERE d.id = ? AND ${LIVE_DOC} AND (
-      d.owner_id = ? OR
-      EXISTS (SELECT 1 FROM document_shares s WHERE s.document_id = d.id AND s.recipient_id = ? AND s.status = 'active' AND s.archive_id IS NULL)
-    )
-  `).get(docId, userId, userId) as {
-    id: string;
-    name: string;
-    storage_path: string;
-    wrapped_key_owner: string;
-    owner_id: string;
-  } | undefined;
-
+  const doc = await findReadableDoc(getDatabase(), docId, userId);
   if (!doc) {
-    audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'denied' });
+    void audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'denied' });
     res.status(404).json({ error: 'Document not found or access denied.' });
     return;
   }
+  void audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'success', details: { access: doc.owner_id === userId ? 'owner' : 'share_recipient', transport: 'chunked' } });
+  res.json({ size: doc.ciphertext_size, chunkSize: CHUNK_SIZE, chunkCount: chunkCount(doc.ciphertext_size) });
+});
 
-  const resolvedPath = resolveStoragePath(doc.storage_path);
-  if (!fs.existsSync(resolvedPath)) {
-    audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'failure', details: { reason: 'artifact_missing' } });
+/** GET /api/documents/:id/chunks/:seq -> raw chunk bytes */
+documentsRouter.get('/:id/chunks/:seq', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const db = getDatabase();
+  const doc = await findReadableDoc(db, String(req.params.id), req.user!.id);
+  const chunk = doc ? await readChunk(db, doc, Number(req.params.seq)) : null;
+  if (!chunk) {
+    res.status(404).json({ error: 'Document not found or access denied.' });
+    return;
+  }
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Length', String(chunk.length));
+  res.end(chunk);
+});
+
+/**
+ * GET /api/documents/:id/download
+ * The whole .sbox in one response (streamed chunk by chunk). The web app uses manifest + chunks.
+ */
+documentsRouter.get('/:id/download', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const docId = String(req.params.id);
+  const db = getDatabase();
+  const doc = await findReadableDoc(db, docId, userId);
+  if (!doc) {
+    void audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'denied' });
+    res.status(404).json({ error: 'Document not found or access denied.' });
+    return;
+  }
+  const first = await readChunk(db, doc, 0);
+  if (!first) {
+    void audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'failure', details: { reason: 'artifact_missing' } });
     res.status(404).json({ error: 'Stored document artifact is missing on server.' });
     return;
   }
 
-  audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'success', details: { access: doc.owner_id === userId ? 'owner' : 'share_recipient' } });
+  void audit(req, { userId, action: 'document.download', resourceType: 'document', resourceId: docId, status: 'success', details: { access: doc.owner_id === userId ? 'owner' : 'share_recipient' } });
   res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Content-Length', String(doc.ciphertext_size));
   res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(doc.name)}.sbox"`);
-  const stream = fs.createReadStream(resolvedPath);
-  stream.pipe(res);
+  const count = chunkCount(doc.ciphertext_size);
+  for (let seq = 0; seq < count; seq++) {
+    const chunk = seq === 0 ? first : await readChunk(db, doc, seq);
+    if (!chunk) {
+      res.destroy(new Error('chunk missing'));
+      return;
+    }
+    if (!res.write(chunk)) await new Promise((r) => res.once('drain', r));
+  }
+  res.end();
+});
+
+/**
+ * POST /api/documents/:id/keep
+ * Moves a document that was uploaded only to be sent into the vault, so it no longer expires
+ * with its shares.
+ */
+documentsRouter.post('/:id/keep', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const userId = req.user!.id;
+  const docId = String(req.params.id);
+  const result = await getDatabase()
+    .prepare(`UPDATE documents AS d SET share_only = 0, updated_at = ? WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`)
+    .run(Date.now(), docId, userId);
+  if (result.changes === 0) {
+    res.status(404).json({ error: 'Document not found or access denied.' });
+    return;
+  }
+  void audit(req, { userId, action: 'document.keep', resourceType: 'document', resourceId: docId, status: 'success' });
+  res.json({ message: 'Saved to your vault.' });
 });
 
 /**
  * PATCH /api/documents/:id/wrapped-key
  * Upgrades a legacy document's wrapped_key_owner to a client-side KEK-wrapped envelope.
  */
-documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const docId = String(req.params.id);
   const { wrappedKeyOwner } = req.body;
@@ -377,24 +558,24 @@ documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, (req: Authen
   // Only upgrades a key that is not yet wrapped. A KEK envelope is never overwritten here, or a
   // stolen session could replace every document key with garbage and destroy the vault.
   const db = getDatabase();
-  const current = db.prepare(`SELECT d.wrapped_key_owner FROM documents d WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`).get(docId, userId) as
+  const current = (await db.prepare(`SELECT d.wrapped_key_owner FROM documents d WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`).get(docId, userId)) as
     | { wrapped_key_owner: string }
     | undefined;
   if (current && isValidKekEnvelopePayload(current.wrapped_key_owner)) {
-    audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'denied', details: { reason: 'already_wrapped' } });
+    void audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'denied', details: { reason: 'already_wrapped' } });
     res.status(409).json({ error: 'This document key is already protected.' });
     return;
   }
   const result = current
-    ? db.prepare(`UPDATE documents SET wrapped_key_owner = ?, updated_at = ? WHERE id = ? AND owner_id = ?`).run(wrappedKeyOwner, Date.now(), docId, userId)
+    ? await db.prepare(`UPDATE documents SET wrapped_key_owner = ?, updated_at = ? WHERE id = ? AND owner_id = ?`).run(wrappedKeyOwner, Date.now(), docId, userId)
     : { changes: 0 };
 
   if (result.changes === 0) {
-    audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'denied' });
+    void audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'denied' });
     res.status(404).json({ error: 'Document not found or access denied.' });
     return;
   }
-  audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'success' });
+  void audit(req, { userId, action: 'document.key_upgrade', resourceType: 'document', resourceId: docId, status: 'success' });
 
   res.json({ message: 'Document key upgraded to zero-knowledge envelope.' });
 });
@@ -402,21 +583,22 @@ documentsRouter.patch('/:id/wrapped-key', requireAuth, requireCsrf, (req: Authen
 /**
  * DELETE /api/documents/:id
  * Moves the document to "Recently deleted": hidden from the vault and from share recipients at
- * once, restorable for 7 days, then purged with its file and shares (see ../retention).
+ * once, restorable for 7 days, then purged with its bytes and shares (see ../retention).
  */
-documentsRouter.delete('/:id', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+documentsRouter.delete('/:id', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const docId = String(req.params.id);
-  const db = getDatabase();
   const now = Date.now();
 
-  const result = db.prepare(`UPDATE documents AS d SET deleted_at = ?, updated_at = ? WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`).run(now, now, docId, userId);
+  const result = await getDatabase()
+    .prepare(`UPDATE documents AS d SET deleted_at = ?, updated_at = ? WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`)
+    .run(now, now, docId, userId);
   if (result.changes === 0) {
-    audit(req, { userId, action: 'document.delete', resourceType: 'document', resourceId: docId, status: 'denied' });
+    void audit(req, { userId, action: 'document.delete', resourceType: 'document', resourceId: docId, status: 'denied' });
     res.status(404).json({ error: 'Document not found or access denied.' });
     return;
   }
-  audit(req, { userId, action: 'document.delete', resourceType: 'document', resourceId: docId, status: 'success' });
+  void audit(req, { userId, action: 'document.delete', resourceType: 'document', resourceId: docId, status: 'success' });
   res.json({ message: 'Moved to Recently deleted. You can restore it for 7 days.', purgeAt: now + RETENTION_MS });
 });
 
@@ -424,9 +606,9 @@ documentsRouter.delete('/:id', requireAuth, requireCsrf, (req: AuthenticatedRequ
  * GET /api/documents/deleted
  * The caller's recently deleted documents (not those inside an archived vault).
  */
-documentsRouter.get('/deleted', requireAuth, (req: AuthenticatedRequest, res: Response): void => {
+documentsRouter.get('/deleted', requireAuth, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
-  const docs = getDatabase()
+  const docs = await getDatabase()
     .prepare(`
       SELECT d.id, d.name, d.ciphertext_size, d.plaintext_size, d.mime_type, d.format_version, d.file_count,
         d.wrapped_key_owner, d.created_at, d.deleted_at, d.deleted_at + ? AS purge_at
@@ -443,27 +625,26 @@ documentsRouter.get('/deleted', requireAuth, (req: AuthenticatedRequest, res: Re
  * Brings a recently deleted document back (its shares become visible again). Counts toward the
  * quota again, so it must fit.
  */
-documentsRouter.post('/:id/restore', requireAuth, requireCsrf, (req: AuthenticatedRequest, res: Response): void => {
+documentsRouter.post('/:id/restore', requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
   const userId = req.user!.id;
   const docId = String(req.params.id);
-  const db = getDatabase();
   const now = Date.now();
-  const outcome = db.transaction((): 'ok' | 'missing' | 'quota' => {
-    const doc = db
+  const outcome = await getDatabase().transaction(async (db): Promise<'ok' | 'missing' | 'quota'> => {
+    const doc = (await db
       .prepare(`SELECT ciphertext_size FROM documents WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL AND archive_id IS NULL AND deleted_at + ? > ?`)
-      .get(docId, userId, RETENTION_MS, now) as { ciphertext_size: number } | undefined;
+      .get(docId, userId, RETENTION_MS, now)) as { ciphertext_size: number } | undefined;
     if (!doc) return 'missing';
-    if (liveBytes(db, userId) + doc.ciphertext_size > req.user!.storageQuotaBytes) return 'quota';
-    db.prepare(`UPDATE documents SET deleted_at = NULL, updated_at = ? WHERE id = ?`).run(now, docId);
+    if ((await liveBytes(db, userId)) + doc.ciphertext_size > req.user!.storageQuotaBytes) return 'quota';
+    await db.prepare(`UPDATE documents SET deleted_at = NULL, updated_at = ? WHERE id = ?`).run(now, docId);
     return 'ok';
-  })();
+  });
   if (outcome !== 'ok') {
-    audit(req, { userId, action: 'document.restore', resourceType: 'document', resourceId: docId, status: outcome === 'quota' ? 'denied' : 'failure', details: { reason: outcome } });
+    void audit(req, { userId, action: 'document.restore', resourceType: 'document', resourceId: docId, status: outcome === 'quota' ? 'denied' : 'failure', details: { reason: outcome } });
     res
       .status(outcome === 'quota' ? 413 : 404)
       .json({ error: outcome === 'quota' ? 'Not enough free space to restore this file. Free up space and try again.' : 'This file can no longer be restored.' });
     return;
   }
-  audit(req, { userId, action: 'document.restore', resourceType: 'document', resourceId: docId, status: 'success' });
+  void audit(req, { userId, action: 'document.restore', resourceType: 'document', resourceId: docId, status: 'success' });
   res.json({ message: 'File restored.' });
 });
