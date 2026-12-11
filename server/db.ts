@@ -39,8 +39,23 @@ type Executor = (sql: string, args: InValue[]) => Promise<ResultSet>;
 /** Realm-safe (a test DOM environment brings its own ArrayBuffer global). */
 const isArrayBuffer = (v: unknown): v is ArrayBuffer => Object.prototype.toString.call(v) === '[object ArrayBuffer]';
 
+/**
+ * Binary arguments as this realm's Uint8Array. The libSQL network client recognises BLOBs with
+ * `instanceof Uint8Array`; a typed array from another realm (Node's Buffer under a test DOM) would
+ * otherwise be sent as text. Copies only in that cross-realm case.
+ */
+function toBlobArg(a: unknown): unknown {
+  if (a instanceof Uint8Array) return a;
+  if (isArrayBuffer(a)) return new Uint8Array(a);
+  if (ArrayBuffer.isView(a) || Object.prototype.toString.call(a) === '[object Uint8Array]') {
+    const view = a as ArrayBufferView;
+    return Uint8Array.from(new Uint8Array(view.buffer as ArrayBuffer, view.byteOffset, view.byteLength) as unknown as ArrayLike<number>);
+  }
+  return a;
+}
+
 function toArgs(args: SqlArg[]): InValue[] {
-  return args.map((a) => (a === undefined ? null : isArrayBuffer(a) ? new Uint8Array(a) : a)) as InValue[];
+  return args.map((a) => (a === undefined ? null : toBlobArg(a))) as InValue[];
 }
 
 /** Plain objects (column name -> value), BLOBs as Buffer: what better-sqlite3 used to return. */

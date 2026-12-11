@@ -26,7 +26,19 @@ interface Session {
 
 type AuditRow = { action: string; status: string; resource_id: string | null; details: string | null; ip_address: string | null };
 
+/** Audit writes are fire-and-forget (they never delay a response), so wait for them to settle. */
 async function auditRowsFor(userId: string): Promise<AuditRow[]> {
+  let rows = await readAuditRows(userId);
+  for (let i = 0; i < 40; i++) {
+    await new Promise((r) => setTimeout(r, 100));
+    const again = await readAuditRows(userId);
+    if (again.length === rows.length) return again;
+    rows = again;
+  }
+  return rows;
+}
+
+async function readAuditRows(userId: string): Promise<AuditRow[]> {
   return (await getDatabase()
     .prepare(`SELECT action, status, resource_id, details, ip_address FROM audit_logs WHERE user_id = ? ORDER BY created_at, rowid`)
     .all(userId)) as AuditRow[];
