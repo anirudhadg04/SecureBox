@@ -46,3 +46,6 @@ __pycache__/
 *.pyc
 .venv/
 venv/
+
+# Vercel CLI project link (created by `vercel link`)
+.vercel
