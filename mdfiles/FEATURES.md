@@ -1,6 +1,6 @@
 # SecureBox — Features List
 
-This document catalogs all **implemented features** in SecureBox today as well as **planned features** organized for staged execution.
+This document catalogs all **implemented features** in SecureBox today and the completed staged roadmap.
 
 ---
 
@@ -38,11 +38,11 @@ This document catalogs all **implemented features** in SecureBox today as well a
 
 ---
 
-## 2. Planned Features (Staged Roadmap)
+## 2. Completed Roadmap
 
-> See [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) for detailed execution stages and acceptance criteria.
+> All four stages of [IMPLEMENTATION_PLAN.md](./IMPLEMENTATION_PLAN.md) are complete. Details and acceptance criteria are kept there for reference.
 
-- **Stage 1 — True Zero-Knowledge Key Custody:** Client-side wrapping of `wrapped_key_owner` and `encrypted_private_key` using a passphrase-derived Key Encryption Key (KEK) so no raw AES key or plaintext private JWK ever reaches the backend.
-- **Stage 2 — Audit Logging & Server Hardening:** Populating `audit_logs` on all sensitive operations, gating dev-only reset token exposure, adding bounded eviction to the rate limiter, and fixing ESM `__dirname` resolution.
-- **Stage 3 — Frontend & Performance Polish:** Fixing `0`-byte file size edge cases, optimizing base64 encoding/decoding for large files, and replacing mock-based logout tests with full integration tests.
-- **Stage 4 — Key Lifecycle, Recovery & Compliance:** Key rotation (`key_version` upgrades), optional M-of-N Shamir's Secret Sharing recovery, streaming/chunked encryption for large files, and WCAG 2.1 AA / GIGW accessibility compliance.
+- **Stage 1 — True Zero-Knowledge Key Custody (done):** `wrapped_key_owner` and `encrypted_private_key` are wrapped client-side with a passphrase-derived Key Encryption Key (KEK); no raw AES key or plaintext private JWK reaches the backend.
+- **Stage 2 — Audit Logging & Server Hardening (done):** `audit_logs` is populated on auth, document, sharing and recovery operations (`server/audit.ts`); the dev reset-token preview requires a non-production `NODE_ENV` plus `SECUREBOX_DEV_RESET_PREVIEW=true`; the rate limiter sweeps and evicts entries; ESM `__dirname` is derived from `import.meta.url`.
+- **Stage 3 — Frontend & Performance Polish (done):** `0`-byte files are handled correctly, base64 conversion is chunked and linear-time, and logout teardown is tested against a live server.
+- **Stage 4 — Key Lifecycle, Recovery & Compliance (done):** Sharing-key rotation (`key_version` with history), recovery kits (single code or M-of-N Shamir shares), chunked encryption and upload for large files, and WCAG 2.1 AA accessibility tests (`tests/a11y/`).

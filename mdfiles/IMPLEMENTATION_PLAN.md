@@ -1,10 +1,12 @@
 # SecureBox — Staged Implementation Plan
 
-This plan breaks down the remaining security hardening, correctness fixes, and feature upgrades into **4 sequential stages**. Each stage has clear scope, target files, acceptance criteria, and verification commands.
+> **Status: complete.** All four stages below are implemented and covered by the test suite (`npx tsc --noEmit` and `npx vitest run` pass). This document is kept as a record of the scope and acceptance criteria.
+
+This plan broke down the security hardening, correctness fixes, and feature upgrades into **4 sequential stages**. Each stage has clear scope, target files, acceptance criteria, and verification commands.
 
 ---
 
-## Stage 1: True Zero-Knowledge Key Custody (Critical Security Fix)
+## Stage 1: True Zero-Knowledge Key Custody (Critical Security Fix) — ✅ Done
 
 **Goal:** Eliminate plaintext key storage on the server so that a compromised database or server memory dump cannot decrypt any user documents or unwrap shared keys.
 
@@ -27,7 +29,7 @@ This plan breaks down the remaining security hardening, correctness fixes, and f
 
 ---
 
-## Stage 2: Audit Logging & Backend Hardening
+## Stage 2: Audit Logging & Backend Hardening — ✅ Done
 
 **Goal:** Implement full auditability and resolve high/medium server-side operational risks.
 
@@ -49,7 +51,7 @@ This plan breaks down the remaining security hardening, correctness fixes, and f
 
 ---
 
-## Stage 3: Frontend Correctness, Performance & Test Fidelity
+## Stage 3: Frontend Correctness, Performance & Test Fidelity — ✅ Done
 
 **Goal:** Fix edge-case UI bugs, optimize binary-to-base64 handling, and strengthen test coverage.
 
@@ -68,7 +70,7 @@ This plan breaks down the remaining security hardening, correctness fixes, and f
 
 ---
 
-## Stage 4: Key Lifecycle, Recovery & Compliance Readiness
+## Stage 4: Key Lifecycle, Recovery & Compliance Readiness — ✅ Done
 
 **Goal:** Prepare SecureBox for institutional, enterprise, and public-sector deployments.
 

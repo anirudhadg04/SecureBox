@@ -128,8 +128,10 @@ Also: `user_keypair_history`, `recovery_kits`, `vault_archives` (key rotation, r
 
 ---
 
-## 5. Known Architectural Gaps (Targeted in Implementation Plan)
+## 5. Resolved Architectural Gaps
 
-1. **Key Custody Gap (Critical):** Currently, `wrapped_key_owner` in `documents` and `encrypted_private_key` in `user_keypairs` are transmitted and stored in plaintext hex/JWK form rather than wrapped client-side with a user-derived KEK. Stage 1 resolves this.
-2. **Audit Log Pipeline:** The `audit_logs` table is defined in `server/db.ts` but routes do not yet write audit events. Stage 2 resolves this.
-3. **Production ESM `__dirname`:** `server/index.ts` references `__dirname` in production static serving; ESM modules require `fileURLToPath(import.meta.url)` (Stage 2).
+The gaps identified in the Implementation Plan have all been closed:
+
+1. **Key Custody (Stage 1):** `wrapped_key_owner` in `documents` and `encrypted_private_key` in `user_keypairs` are wrapped client-side with a user-derived KEK before upload; the server stores only authenticated ciphertext.
+2. **Audit Log Pipeline (Stage 2):** Auth, document, sharing and recovery routes write sanitized events to `audit_logs` via `server/audit.ts`.
+3. **Production ESM `__dirname` (Stage 2):** `server/app.ts` derives its directory from `fileURLToPath(import.meta.url)`.
