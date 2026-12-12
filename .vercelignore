@@ -11,3 +11,13 @@ Dockerfile
 docker-compose.yml
 mdfiles/
 tests/
+# Secrets and local-only files: never upload them with `vercel deploy`. Production secrets belong
+# in Vercel's Environment Variables, not in files.
+.env
+.env.*
+!.env.example
+*.key
+*.pem
+securebox-recovery-code*
+securebox-*.txt
+.claude/
