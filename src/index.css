@@ -1905,3 +1905,23 @@ select.form-input option { background: var(--sb-surface-solid); color: var(--sb-
   .theme-option.is-active::after,
   .sidebar-nav-item.active::after { animation: none; display: none; }
 }
+
+/* ---------- Brand mark ---------- */
+/* The padlock-cube logo stands on its own: no badge, just the mark in the theme colour with a glow */
+.logo-graphic {
+  width: 44px;
+  height: 44px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: none;
+  color: rgb(var(--theme-rgb));
+  --logo-ink: #0a0d14;
+  filter: drop-shadow(0 0 8px rgba(var(--theme-rgb), 0.55));
+}
+
+.logo-graphic svg { width: 44px; height: 44px; }
+
+@media (forced-colors: active) {
+  .logo-graphic { filter: none; color: CanvasText; --logo-ink: Canvas; }
+}

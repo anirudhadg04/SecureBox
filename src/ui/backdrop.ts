@@ -5,6 +5,8 @@
  * unexpected types) falls back to the default. It is a device-local display preference only.
  */
 
+import { LOGO_COLORS, logoDataUri } from './logo';
+
 export const BACKDROPS = ['moon', 'earth', 'mars', 'binary'] as const;
 export type Backdrop = (typeof BACKDROPS)[number];
 
@@ -35,5 +37,9 @@ export function saveBackdrop(value: Backdrop): void {
 
 /** Applies a (re-validated) backdrop to the document root as a data attribute only. */
 export function applyBackdrop(value: Backdrop, root: HTMLElement = document.documentElement): void {
-  root.dataset.backdrop = isBackdrop(value) ? value : DEFAULT_BACKDROP;
+  const mode = isBackdrop(value) ? value : DEFAULT_BACKDROP;
+  root.dataset.backdrop = mode;
+  // Tint the favicon to match (colour from a fixed table, never from input).
+  const icon = root.ownerDocument.querySelector<HTMLLinkElement>('link[rel="icon"]');
+  if (icon) icon.href = logoDataUri(LOGO_COLORS[mode]);
 }

@@ -32,6 +32,7 @@ import { ToastViewport } from './ui/components/common/Toast';
 import { SessionPill } from './ui/components/common/SessionPill';
 import { PipelineCard } from './ui/components/common/PipelineCard';
 import { HalftoneSphere } from './ui/components/common/HalftoneSphere';
+import { SecureBoxLogo } from './ui/components/common/SecureBoxLogo';
 import { BACKDROPS, applyBackdrop, loadBackdrop, saveBackdrop } from './ui/backdrop';
 import type { Backdrop } from './ui/backdrop';
 
@@ -388,7 +389,7 @@ const AppContent: React.FC = () => {
         <aside className="glass-sidebar" aria-label="Main Navigation">
           <div className="sidebar-logo">
             <div className="logo-graphic" aria-hidden="true">
-              <ShieldCheck size={26} strokeWidth={2} />
+              <SecureBoxLogo size={40} />
             </div>
             <div>
               <div className="sidebar-brand-name">SecureBox</div>

@@ -45,4 +45,16 @@ describe('backdrop preference', () => {
     expect(document.documentElement.dataset.backdrop).toBe(DEFAULT_BACKDROP);
     expect(document.documentElement.getAttribute('style')).toBeNull();
   });
+
+  it('tints the favicon from the fixed per-mode colour table', () => {
+    const link = document.createElement('link');
+    link.rel = 'icon';
+    document.head.appendChild(link);
+    applyBackdrop('mars');
+    expect(decodeURIComponent(link.href)).toContain('#ff9669');
+    applyBackdrop('<script>' as never);
+    expect(decodeURIComponent(link.href)).toContain('#cddeff');
+    expect(decodeURIComponent(link.href)).not.toContain('<script>');
+    link.remove();
+  });
 });
