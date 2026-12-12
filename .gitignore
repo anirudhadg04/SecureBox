@@ -54,3 +54,4 @@ venv/
 
 # Vercel CLI project link (created by `vercel link`)
 .vercel
+.env*
