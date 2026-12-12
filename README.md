@@ -10,9 +10,9 @@ SecureBox is a full-stack web application designed to give users cryptographic c
 
 ## 1. Documentation Index
 
-- **[Features List](./mdfiles/FEATURES.md)** — Implemented capabilities and staged roadmap
+- **[Features List](./mdfiles/FEATURES.md)** — Implemented capabilities and completed roadmap
 - **[System Architecture](./mdfiles/ARCHITECTURE.md)** — Component boundaries, `.sbox` binary specs, DB schema, and API surface
-- **[Implementation Plan](./mdfiles/IMPLEMENTATION_PLAN.md)** — 4-stage execution roadmap with acceptance criteria
+- **[Implementation Plan](./mdfiles/IMPLEMENTATION_PLAN.md)** — 4-stage roadmap (complete) with acceptance criteria
 - **[Security Specification](./SECURITY.md)** — Threat model, OWASP Top 10 mapping, and cryptographic details
 
 ---
