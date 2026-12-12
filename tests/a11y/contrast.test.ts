@@ -1,8 +1,8 @@
 /**
  * Stage 4: WCAG 2.1 AA colour contrast (1.4.3 text >= 4.5:1, 1.4.11 focus indicator >= 3:1),
  * computed from the real design tokens in src/index.css. The theme is dark with light text, so
- * semi-transparent backgrounds are composited over the lightest page tone (the cool haze of
- * the night sky), which is the worst case.
+ * semi-transparent backgrounds are composited over the lightest page tone (the brightest dot of
+ * the dimmed backdrop planet), which is the worst case.
  */
 import { describe, expect, it } from 'vitest';
 import fs from 'fs';
@@ -43,14 +43,15 @@ const ratio = (a: RGB, b: RGB) => {
   return (hi + 0.05) / (lo + 0.05);
 };
 
-// Lightest page tone (the night sky under its cool haze, .app-viewport::before) is the
-// worst-case backdrop for light text on translucent glass surfaces.
-const PAGE: RGB = [0x14, 0x1b, 0x25];
+// Worst-case backdrop: the lit face of the Moon behind a frosted pane. Panes blur the dot field, so
+// what sits behind text is its local average: ~70% dot coverage of a near-white dot at 62% opacity,
+// plus the corona glow (#70747c). Every text element sits on a glass surface (sidebar, panels, top
+// bar pills, footer pill), so text is checked against those surfaces composited over this tone.
+const PAGE: RGB = [0x70, 0x74, 0x7c];
 const WHITE: RGB = [255, 255, 255];
 const bg = (name: string) => parseColor(token(name), PAGE);
 
 const backgrounds: Record<string, RGB> = {
-  page: PAGE,
   'surface-solid': bg('--sb-surface-solid'),
   surface: bg('--sb-surface'),
   'app-bg': bg('--sb-app-bg'),

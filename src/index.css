@@ -15,64 +15,69 @@
   --font-mono: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Monaco, Consolas, "Liberation Mono", monospace;
 
   /* Page and surfaces */
-  --sb-background: #08090a;
-  --sb-app-bg: rgba(18, 20, 24, 0.6);
-  --sb-surface: rgba(28, 31, 36, 0.55);
-  --sb-surface-solid: #141619;
-  --sb-surface-raised: #1b1e23;
-  --sb-surface-subtle: rgba(255, 255, 255, 0.04);
-  --sb-surface-hover: rgba(255, 255, 255, 0.06);
+  --sb-background: #06070a;
+  /* Glass surfaces: a dark, theme-agnostic tint that the frosted backdrop shines through. These
+     values are the composite the panes resolve to (tint + white sheen), so the contrast test can
+     check them against the brightest blurred sky. */
+  --sb-app-bg: rgba(10, 12, 18, 0.55);
+  --sb-surface: rgba(26, 30, 40, 0.56);
+  --sb-surface-solid: #12151c;
+  --sb-surface-raised: #1a1e28;
+  --sb-surface-subtle: rgba(8, 10, 14, 0.42);
+  --sb-surface-hover: rgba(255, 255, 255, 0.08);
 
-  /* Text: WCAG 2.1 AA (>= 4.5:1) on every surface, composited over the lightest page tone (#141b25) */
-  --sb-text: #f3f4f6;
-  --sb-text-secondary: #c9cdd4;
-  --sb-text-muted: #a3a9b3;
+  /* Text: WCAG 2.1 AA (>= 4.5:1) on every surface, composited over the brightest blurred sky
+     (the lit face of the Moon behind a frosted pane, #70747c) */
+  --sb-text: #f6f8fc;
+  --sb-text-secondary: #dde2ea;
+  --sb-text-muted: #c3c9d3;
 
-  /* Accent (indigo) */
-  /* Phosphor: pale ice-blue light, like an old dot-matrix display */
-  --acc-rgb: 110, 160, 214;
-  --acc-2-rgb: 158, 198, 238;
-  --acc-3-rgb: 207, 234, 255;
-  --acc-deep-rgb: 52, 92, 140;
-  --phosphor-rgb: 207, 234, 255;
-  --acc-ink: #d6e9fa;
-  --sb-primary: #a9cdf1;
-  --sb-primary-hover: #c8e0f7;
+  /* Theme light: the active planet tints glows, active states and accents (see [data-backdrop]) */
+  --theme-rgb: 205, 222, 255;
+  --theme-2-rgb: 150, 182, 255;
+  --acc-rgb: 140, 170, 235;
+  --acc-2-rgb: 175, 198, 245;
+  --acc-3-rgb: 215, 228, 255;
+  --acc-deep-rgb: 70, 95, 170;
+  --phosphor-rgb: var(--theme-rgb);
+  --acc-ink: #e3ecff;
+  --sb-primary: #cfe0ff;
+  --sb-primary-hover: #e6efff;
 
-  --sb-border: rgba(255, 255, 255, 0.12);
-  --sb-border-subtle: rgba(255, 255, 255, 0.08);
-  --sb-border-strong: rgba(255, 255, 255, 0.2);
-  --sb-border-focus: #a9cdf1;
+  --sb-border: rgba(255, 255, 255, 0.16);
+  --sb-border-subtle: rgba(255, 255, 255, 0.1);
+  --sb-border-strong: rgba(255, 255, 255, 0.26);
+  --sb-border-focus: #cfe0ff;
 
   /* Pill tags & status badges */
-  --tag-low-bg: rgba(16, 185, 129, 0.14);
+  --tag-low-bg: rgba(6, 40, 30, 0.62);
   --tag-low-text: #86efc0;
   --tag-low-border: rgba(52, 211, 153, 0.3);
 
-  --tag-medium-bg: rgba(110, 160, 214, 0.16);
-  --tag-medium-text: #cfe3f7;
-  --tag-medium-border: rgba(158, 198, 238, 0.32);
+  --tag-medium-bg: rgba(20, 28, 48, 0.6);
+  --tag-medium-text: #dbe7ff;
+  --tag-medium-border: rgba(var(--theme-rgb), 0.38);
 
-  --tag-high-bg: rgba(239, 68, 68, 0.14);
+  --tag-high-bg: rgba(48, 10, 12, 0.62);
   --tag-high-text: #fcabab;
   --tag-high-border: rgba(248, 113, 113, 0.32);
 
   /* Semantic states */
-  --state-success-bg: rgba(16, 185, 129, 0.1);
+  --state-success-bg: rgba(6, 34, 26, 0.6);
   --state-success-border: rgba(52, 211, 153, 0.28);
   --state-success-text: #8ef0c6;
 
-  --state-error-bg: rgba(239, 68, 68, 0.1);
+  --state-error-bg: rgba(44, 10, 12, 0.6);
   --state-error-border: rgba(248, 113, 113, 0.3);
   --state-error-text: #fdb0b0;
 
-  --state-warning-bg: rgba(245, 158, 11, 0.1);
+  --state-warning-bg: rgba(42, 28, 6, 0.6);
   --state-warning-border: rgba(251, 191, 36, 0.28);
   --state-warning-text: #fcd88a;
 
-  --state-info-bg: rgba(207, 234, 255, 0.07);
-  --state-info-border: rgba(207, 234, 255, 0.24);
-  --state-info-text: #d7ecfb;
+  --state-info-bg: rgba(10, 14, 24, 0.5);
+  --state-info-border: rgba(var(--theme-rgb), 0.35);
+  --state-info-text: #e3ecff;
 
   /* Buttons */
   /* Primary action: a smoked-glass pill with bright ink */
@@ -81,8 +86,8 @@
   --btn-primary-hover: #46494f;
   --btn-primary-active: #2e3035;
 
-  --btn-secondary-bg: rgba(255, 255, 255, 0.08);
-  --btn-secondary-text: #f3f4f6;
+  --btn-secondary-bg: rgba(10, 12, 18, 0.55);
+  --btn-secondary-text: #f6f8fc;
   --btn-secondary-border: rgba(255, 255, 255, 0.16);
   --btn-secondary-hover: rgba(255, 255, 255, 0.13);
 
@@ -93,14 +98,22 @@
   --sb-radius-xl: 26px;
   --sb-radius-pill: 9999px;
 
-  /* Glass material */
-  --glass-fill: linear-gradient(150deg, rgba(255, 255, 255, 0.085) 0%, rgba(207, 234, 255, 0.035) 50%, rgba(255, 255, 255, 0.025) 100%);
-  --glass-fill-soft: linear-gradient(150deg, rgba(255, 255, 255, 0.06) 0%, rgba(207, 234, 255, 0.025) 60%, rgba(255, 255, 255, 0.015) 100%);
-  --glass-fill-strong: linear-gradient(150deg, rgba(30, 33, 38, 0.97) 0%, rgba(14, 15, 18, 0.98) 100%);
-  --glass-edge: rgba(255, 255, 255, 0.11);
-  --glass-rim: inset 0 1px 0 rgba(255, 255, 255, 0.12), inset 0 -1px 0 rgba(0, 0, 0, 0.25);
-  --shadow-card: var(--glass-rim), 0 24px 50px -26px rgba(0, 0, 0, 0.8);
-  --shadow-pop: 0 40px 90px -30px rgba(0, 0, 0, 0.9), 0 0 60px -30px rgba(207, 234, 255, 0.25);
+  /* Glass material: frosted, translucent, lit from the top-left, tinted by the active planet */
+  --glass-blur: blur(22px) saturate(165%);
+  --glass-fill:
+    linear-gradient(155deg, rgba(255, 255, 255, 0.12) 0%, rgba(255, 255, 255, 0.04) 38%, rgba(var(--theme-rgb), 0.05) 100%),
+    rgba(12, 15, 22, 0.46);
+  --glass-fill-soft:
+    linear-gradient(155deg, rgba(255, 255, 255, 0.10) 0%, rgba(255, 255, 255, 0.03) 60%),
+    rgba(12, 15, 22, 0.5);
+  --glass-fill-strong: linear-gradient(150deg, rgba(30, 34, 46, 0.96) 0%, rgba(12, 14, 20, 0.97) 100%);
+  --glass-edge: rgba(255, 255, 255, 0.2);
+  --glass-rim:
+    inset 1px 1px 0 rgba(255, 255, 255, 0.22),
+    inset -1px -1px 0 rgba(255, 255, 255, 0.04),
+    inset 0 0 24px -10px rgba(var(--theme-rgb), 0.35);
+  --shadow-card: var(--glass-rim), 0 24px 50px -26px rgba(0, 0, 0, 0.85), 0 0 60px -30px rgba(var(--theme-rgb), 0.45);
+  --shadow-pop: 0 40px 90px -30px rgba(0, 0, 0, 0.9), 0 0 70px -26px rgba(var(--theme-rgb), 0.45);
   --font-label: var(--font-mono);
 
   --focus-ring: 2px solid var(--sb-border-focus);
@@ -116,6 +129,46 @@
   --bg-subtle: var(--sb-surface-subtle);
   --bg-card: var(--sb-surface);
   --radius-md: var(--sb-radius-md);
+}
+
+/* ---------- Theme palettes (set on <html data-backdrop>, an allowlisted value) ---------- */
+[data-backdrop="earth"] {
+  --theme-rgb: 120, 190, 255;
+  --theme-2-rgb: 110, 230, 165;
+  --acc-rgb: 70, 150, 235;
+  --acc-2-rgb: 120, 190, 255;
+  --acc-3-rgb: 200, 230, 255;
+  --acc-deep-rgb: 30, 90, 170;
+  --acc-ink: #d6ebff;
+  --sb-primary: #b3daff;
+  --sb-primary-hover: #d3e9ff;
+  --sb-border-focus: #a8d4ff;
+}
+
+[data-backdrop="mars"] {
+  --theme-rgb: 255, 150, 105;
+  --theme-2-rgb: 255, 205, 155;
+  --acc-rgb: 235, 115, 75;
+  --acc-2-rgb: 255, 160, 120;
+  --acc-3-rgb: 255, 220, 200;
+  --acc-deep-rgb: 160, 60, 35;
+  --acc-ink: #ffe2d6;
+  --sb-primary: #ffc4ab;
+  --sb-primary-hover: #ffd9c8;
+  --sb-border-focus: #ffb898;
+}
+
+[data-backdrop="binary"] {
+  --theme-rgb: 95, 255, 175;
+  --theme-2-rgb: 70, 210, 255;
+  --acc-rgb: 40, 200, 130;
+  --acc-2-rgb: 95, 235, 170;
+  --acc-3-rgb: 200, 255, 225;
+  --acc-deep-rgb: 20, 120, 80;
+  --acc-ink: #d4ffe8;
+  --sb-primary: #9ef7c6;
+  --sb-primary-hover: #c2fadb;
+  --sb-border-focus: #8ff2bb;
 }
 
 /* ---------- Base ---------- */
@@ -205,7 +258,7 @@ code { font-family: var(--font-mono); color: var(--acc-ink); }
     radial-gradient(1px 1px at 93% 71%, rgba(255, 255, 255, 0.3), transparent 60%),
     radial-gradient(1px 1px at 6% 88%, rgba(255, 255, 255, 0.3), transparent 60%),
     /* faint cool haze where the planet sits, darker edges */
-    radial-gradient(ellipse 50% 40% at 62% 12%, rgba(120, 170, 225, 0.09), transparent 70%),
+    radial-gradient(ellipse 60% 40% at 58% 100%, rgba(120, 170, 225, 0.08), transparent 70%),
     radial-gradient(ellipse 85% 80% at 50% 40%, transparent 55%, rgba(0, 0, 0, 0.5) 100%),
     #08090a;
   transform: translateZ(0);
@@ -231,8 +284,22 @@ code { font-family: var(--font-mono); color: var(--acc-ink); }
   box-shadow: var(--shadow-card);
 }
 
+/* Real frosted glass on the large top-level panes only (nested panes never stack a second blur) */
+@supports ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass-sidebar,
+  .panel-card,
+  .pipeline-card,
+  .search-pill-box,
+  .session-pill,
+  .app-footer-pill {
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+  }
+}
+
 .search-pill-box,
 .session-pill,
+.app-footer-pill,
 .selected-file-badge,
 .vault-undo-bar,
 .vault-deleted,
@@ -253,12 +320,16 @@ code { font-family: var(--font-mono); color: var(--acc-ink); }
   left: 18%;
   right: 18%;
   height: 1px;
-  background: linear-gradient(90deg, transparent, rgba(var(--phosphor-rgb), 0.55), transparent);
+  background: linear-gradient(90deg, transparent, rgba(var(--theme-rgb), 0.95), transparent);
+  box-shadow: 0 0 12px 1px rgba(var(--theme-rgb), 0.6);
   pointer-events: none;
 }
 
 .panel-card,
-.pipeline-card { position: relative; }
+.pipeline-card,
+.glass-sidebar { position: relative; }
+
+.glass-sidebar::before { content: ''; position: absolute; top: -1px; left: 18%; right: 18%; height: 1px; background: linear-gradient(90deg, transparent, rgba(var(--theme-rgb), 0.95), transparent); box-shadow: 0 0 12px 1px rgba(var(--theme-rgb), 0.6); pointer-events: none; }
 
 /* ---------- Sidebar ---------- */
 .glass-sidebar {
@@ -337,11 +408,15 @@ code { font-family: var(--font-mono); color: var(--acc-ink); }
 .sidebar-nav-item:hover { background: var(--sb-surface-hover); color: var(--sb-text); }
 
 .sidebar-nav-item.active {
-  background: linear-gradient(135deg, rgba(255, 255, 255, 0.10), rgba(var(--phosphor-rgb), 0.05));
+  position: relative;
+  overflow: hidden;
+  background: linear-gradient(135deg, rgba(var(--theme-rgb), 0.26), rgba(var(--theme-rgb), 0.08));
   color: #fff;
   font-weight: 600;
-  box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.12), inset 0 1px 0 rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 0 0 1px rgba(var(--theme-rgb), 0.45), inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 0 22px -8px rgba(var(--theme-rgb), 0.8);
 }
+
+.sidebar-nav-item.active svg { color: rgb(var(--theme-rgb)); filter: drop-shadow(0 0 4px rgba(var(--theme-rgb), 0.8)); }
 
 .sidebar-nav-item.active .nav-label::before {
   content: '';
@@ -356,7 +431,6 @@ code { font-family: var(--font-mono); color: var(--acc-ink); }
 
 .sidebar-nav-item.active .nav-label > span { order: 3; }
 
-.sidebar-nav-item.active svg { color: #fff; }
 
 .nav-chip {
   font-size: 0.6875rem;
@@ -566,129 +640,160 @@ code { font-family: var(--font-mono); color: var(--acc-ink); }
 .session-pill-time { font-weight: 600; color: var(--sb-text); font-variant-numeric: tabular-nums; }
 .session-pill-date { margin-left: 8px; font-weight: 400; color: var(--sb-text-muted); }
 
-/* ---------- Hero stage (encrypt / decrypt) ----------
-   Open space on the night sky (no pane): a dot-matrix planet rising behind centred copy, with a
-   dashed orbit. The planet is a canvas painted once (see HalftoneSphere.tsx); the orbit is a
-   static SVG. Nothing here animates. */
-.hero-stage {
-  --sphere: min(460px, 78vw);
-  position: relative;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-  justify-content: flex-start;
-  padding: calc(var(--sphere) * 0.56 + 12px) 16px 6px;
-  text-align: center;
-  isolation: isolate;
-}
-
-.hero-sky {
-  position: absolute;
+/* ---------- Backdrop: a planet in the night sky ----------
+   A fixed layer behind the whole app: the planet is a canvas painted once per mode (see
+   HalftoneSphere.tsx), its corona and the ambient light bleed are static gradients, and the orbit
+   is a static SVG. The backdrop never animates: frosted panes re-blur whatever moves behind them,
+   so a still sky is what keeps the glass smooth on modest hardware. */
+.sky-layer {
+  --planet: min(118vh, 92vw);
+  position: fixed;
   inset: 0;
   z-index: -1;
   overflow: hidden;
   pointer-events: none;
-  /* Soft phosphor glow around the planet (a gradient, not a filter) */
-  background: radial-gradient(circle at 50% calc(12px + var(--sphere) * 0.42), rgba(var(--phosphor-rgb), 0.10), transparent calc(var(--sphere) * 0.62));
+  background:
+    /* corona around the rising planet */
+    radial-gradient(circle at 58% calc(100vh - var(--planet) * -0.1), rgba(var(--theme-rgb), 0.30) 0, rgba(var(--theme-rgb), 0.12) calc(var(--planet) * 0.48), transparent calc(var(--planet) * 0.75)),
+    /* ambient light bleeding across the viewport */
+    radial-gradient(ellipse 55% 45% at 12% 0%, rgba(var(--theme-2-rgb), 0.16), transparent 70%),
+    radial-gradient(ellipse 45% 40% at 100% 20%, rgba(var(--theme-rgb), 0.12), transparent 70%);
 }
 
-.hero-sphere {
+.sky-planet {
   position: absolute;
-  left: 50%;
-  top: 12px;
-  width: var(--sphere);
-  height: var(--sphere);
+  /* Rises from below the fold, offset toward the content column */
+  left: 58%;
+  top: calc(100vh - var(--planet) * 0.4);
+  width: var(--planet);
+  height: var(--planet);
   transform: translateX(-50%);
-  /* The planet rises out of the dark: its lower half fades away before the copy starts */
-  -webkit-mask-image: linear-gradient(180deg, #000 0%, #000 34%, rgba(0, 0, 0, 0.45) 48%, transparent 60%);
-  mask-image: linear-gradient(180deg, #000 0%, #000 34%, rgba(0, 0, 0, 0.45) 48%, transparent 60%);
+  opacity: 0.62;
 }
 
-.hero-orbit {
+/* Bright rim/specular sheen on the planet's lit cap (a gradient ring, not a filter) */
+.sky-layer::after {
+  content: '';
   position: absolute;
-  left: 50%;
-  top: calc(var(--sphere) * 0.06);
-  width: min(900px, 118vw);
-  height: calc(var(--sphere) * 0.6);
-  transform: translateX(-50%) rotate(-9deg);
-  overflow: visible;
-  -webkit-mask-image: linear-gradient(180deg, #000 55%, transparent 95%);
-  mask-image: linear-gradient(180deg, #000 55%, transparent 95%);
+  left: 58%;
+  top: calc(100vh - var(--planet) * 0.4);
+  width: var(--planet);
+  height: var(--planet);
+  transform: translateX(-50%);
+  border-radius: 50%;
+  background: radial-gradient(circle at 42% 18%, rgba(255, 255, 255, 0.22), rgba(var(--theme-rgb), 0.08) 22%, transparent 45%);
+  box-shadow: 0 0 0 1px rgba(var(--theme-rgb), 0.35), 0 0 80px 6px rgba(var(--theme-rgb), 0.28);
 }
 
-.hero-orbit ellipse {
+.sky-orbit {
+  position: absolute;
+  /* Same square box as the planet, so the orbit is centred on the globe */
+  left: 58%;
+  top: calc(100vh - var(--planet) * 0.4);
+  width: var(--planet);
+  height: var(--planet);
+  transform: translateX(-50%);
+  overflow: visible;
+  z-index: 1;
+}
+
+.sky-orbit ellipse {
   fill: none;
-  stroke: rgba(var(--phosphor-rgb), 0.38);
+  stroke: rgba(var(--theme-rgb), 0.55);
   stroke-width: 1;
-  stroke-dasharray: 3 6;
+  stroke-dasharray: 3 7;
   vector-effect: non-scaling-stroke;
 }
 
-.hero-orbit-node {
-  fill: rgb(var(--phosphor-rgb));
-  filter: drop-shadow(0 0 4px rgba(var(--phosphor-rgb), 0.9));
+.sky-rocket-body { fill: #eef3ff; stroke: rgba(var(--theme-rgb), 0.9); stroke-width: 0.8; }
+.sky-rocket-fin { fill: rgb(var(--theme-rgb)); }
+.sky-rocket-window { fill: rgb(var(--acc-deep-rgb)); stroke: #fff; stroke-width: 0.8; }
+
+.sky-rocket {
+  filter: drop-shadow(0 0 6px rgba(var(--theme-rgb), 0.7));
 }
 
-.hero-copy {
+/* Thruster flicker: a transform on a tiny element parked clear of the panes */
+.sky-rocket-flame {
+  transform-box: fill-box;
+  transform-origin: right center;
+  animation: sb-thrust 0.18s ease-in-out infinite alternate;
+  filter: drop-shadow(0 0 5px rgba(255, 150, 60, 0.9));
+}
+
+@keyframes sb-thrust {
+  from { transform: scaleX(0.78) scaleY(0.9); opacity: 0.85; }
+  to { transform: scaleX(1.08) scaleY(1.05); opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .sky-rocket-flame { animation: none; }
+}
+
+/* ---------- Theme switcher (top bar) ---------- */
+.theme-switcher {
   position: relative;
-  max-width: 660px;
-  display: flex;
-  flex-direction: column;
-  align-items: center;
-}
-
-.hero-title {
-  font-size: clamp(1.75rem, 3.2vw, 2.4rem);
-  font-weight: 700;
-  letter-spacing: -0.025em;
-  line-height: 1.1;
-  color: #fff;
-  text-shadow: 0 2px 18px rgba(0, 0, 0, 0.9);
-}
-
-.hero-role {
-  margin-top: 8px;
-  font-family: var(--font-label);
-  font-size: 0.8125rem;
-  font-weight: 500;
-  letter-spacing: 0.14em;
-  text-transform: uppercase;
-  color: var(--sb-text-secondary);
-}
-
-.hero-sub {
-  margin-top: 16px;
-  font-size: 1.0625rem;
-  line-height: 1.55;
-  color: var(--sb-text-muted);
-  text-shadow: 0 1px 12px rgba(0, 0, 0, 0.9);
-}
-
-.hero-actions {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 12px;
-  margin-top: 24px;
-}
-
-.hero-btn { padding: 12px 22px; font-size: 0.95rem; }
-
-.hero-status {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  margin-top: 16px;
-  font-size: 0.8125rem;
-  color: var(--sb-text-muted);
+  gap: 2px;
+  height: 44px;
+  padding: 4px;
+  border-radius: var(--sb-radius-md);
+  background: var(--glass-fill-soft);
+  border: 1px solid var(--glass-edge);
+  box-shadow: var(--glass-rim), 0 0 30px -14px rgba(var(--theme-rgb), 0.6);
+  overflow: hidden;
 }
 
-.hero-status-dot {
-  width: 6px;
-  height: 6px;
-  border-radius: 50%;
-  background: #6ee7b7;
-  box-shadow: 0 0 8px rgba(110, 231, 183, 0.7);
+.theme-option {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  height: 100%;
+  padding: 0 10px;
+  border: 1px solid transparent;
+  border-radius: 11px;
+  background: transparent;
+  color: var(--sb-text-secondary);
+  font-size: 0.8125rem;
+  font-weight: 600;
+  cursor: pointer;
+  overflow: hidden;
+  transition: background-color var(--ease), color var(--ease), border-color var(--ease);
+}
+
+.theme-option:hover { color: #fff; background: var(--sb-surface-hover); }
+
+.theme-option.is-active {
+  color: #fff;
+  background: linear-gradient(180deg, rgba(var(--theme-rgb), 0.32), rgba(var(--theme-rgb), 0.12));
+  border-color: rgba(var(--theme-rgb), 0.55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 0 18px -4px rgba(var(--theme-rgb), 0.75);
+}
+
+.theme-option svg { flex-shrink: 0; }
+.theme-option.is-active svg { color: rgb(var(--theme-rgb)); filter: drop-shadow(0 0 5px rgba(var(--theme-rgb), 0.9)); }
+
+/* A slow light glint sweeping across the active option: transform-only on a tiny element, so it is
+   composited by the GPU and never triggers layout or repaints elsewhere. */
+.theme-option.is-active::after,
+.sidebar-nav-item.active::after {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 0;
+  width: 40%;
+  background: linear-gradient(100deg, transparent, rgba(255, 255, 255, 0.28), transparent);
+  transform: translateX(-120%);
+  animation: sb-glint 5.5s ease-in-out infinite;
+  pointer-events: none;
+}
+
+@keyframes sb-glint {
+  0%, 70% { transform: translateX(-120%); }
+  100% { transform: translateX(320%); }
 }
 
 /* ---------- Cards ---------- */
@@ -1098,7 +1203,8 @@ select.form-input option { background: var(--sb-surface-solid); color: var(--sb-
   display: inline-flex;
   align-items: center;
   gap: 10px;
-  padding: 4px 4px 8px;
+  padding: 9px 16px;
+  border-radius: var(--sb-radius-pill);
   font-size: 0.8125rem;
   color: var(--sb-text-muted);
 }
@@ -1611,7 +1717,7 @@ select.form-input option { background: var(--sb-surface-solid); color: var(--sb-
 
 /* ---------- Responsive ---------- */
 @media (max-width: 1180px) {
-  .hero-stage { min-height: 400px; }
+  .sky-layer { --planet: min(110vh, 110vw); }
 }
 
 @media (max-width: 1100px) {
@@ -1628,6 +1734,11 @@ select.form-input option { background: var(--sb-surface-solid); color: var(--sb-
     overflow: visible;
   }
   .glass-main { width: 100%; }
+}
+
+@media (max-width: 1200px) {
+  .theme-option span { display: none; }
+  .theme-option { padding: 0 9px; }
 }
 
 @media (max-width: 900px) {
@@ -1648,9 +1759,9 @@ select.form-input option { background: var(--sb-surface-solid); color: var(--sb-
 }
 
 @media (max-width: 640px) {
-  .hero-stage { min-height: 360px; }
-  .hero-sub { font-size: 0.95rem; }
-  .hero-actions .btn { flex: 1 1 auto; }
+  .sky-planet,
+  .sky-orbit,
+  .sky-layer::after { left: 50%; }
   .main-topbar .session-pill { display: none; }
   .kbd-group { display: none; }
 }
@@ -1667,6 +1778,7 @@ select.form-input option { background: var(--sb-surface-solid); color: var(--sb-
   .guest-cta-text,
   .guest-cta-icon,
   .privacy-status { display: none; }
+  .theme-option span { display: none; }
 }
 
 /* ---------- Compatibility ---------- */
@@ -1694,7 +1806,7 @@ select.form-input option { background: var(--sb-surface-solid); color: var(--sb-
 /* Windows High Contrast / forced colours: let the system palette win */
 @media (forced-colors: active) {
   .app-viewport::before,
-  .hero-sky { display: none; }
+  .sky-layer { display: none; }
   .btn, .sidebar-nav-item, .tab-btn, .ks-icon-btn { border: 1px solid ButtonText; }
   .sidebar-nav-item.active, .tab-btn.active { outline: 2px solid Highlight; }
 }
@@ -1707,4 +1819,89 @@ select.form-input option { background: var(--sb-surface-solid); color: var(--sb-
   .glass-stat-card,
   .key-security-panel { box-shadow: var(--glass-rim); }
   .modal-backdrop { backdrop-filter: none; -webkit-backdrop-filter: none; background: rgba(4, 5, 5, 0.88); }
+}
+
+/* ---------- Theme light on foreground accents ---------- */
+.panel-icon,
+.pipeline-node,
+.file-icon-chip,
+.ks-summary-icon,
+.ks-tile-icon,
+.vault-lock-icon {
+  color: rgb(var(--theme-rgb));
+  background: radial-gradient(circle at 35% 25%, rgba(var(--theme-rgb), 0.28), rgba(10, 12, 18, 0.55) 75%);
+  border-color: rgba(var(--theme-rgb), 0.4);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.2), 0 0 18px -6px rgba(var(--theme-rgb), 0.7);
+}
+
+.ks-tile-icon.is-ok { color: var(--tag-low-text); background: var(--tag-low-bg); }
+.ks-tile-icon.is-warn { color: #fcd34d; background: rgba(42, 28, 6, 0.6); }
+.vault-lock-icon.is-danger { color: var(--state-error-text); background: rgba(44, 10, 12, 0.6); border-color: rgba(248, 113, 113, 0.4); }
+
+.logo-graphic,
+.dropzone-orb {
+  color: #fff;
+  background: radial-gradient(circle at 35% 30%, rgba(255, 255, 255, 0.55), rgba(var(--theme-rgb), 0.45) 45%, rgba(var(--acc-deep-rgb), 0.55) 100%);
+  border-color: rgba(255, 255, 255, 0.45);
+  box-shadow: 0 0 26px -2px rgba(var(--theme-rgb), 0.75), inset 0 1px 0 rgba(255, 255, 255, 0.5);
+}
+
+.dropzone-label .dropzone-orb svg { color: #fff; }
+
+.dropzone {
+  border-color: rgba(var(--theme-rgb), 0.35);
+  background: rgba(var(--theme-rgb), 0.04);
+}
+
+.dropzone:hover,
+.dropzone.drag-active {
+  border-color: rgba(var(--theme-rgb), 0.8);
+  background: rgba(var(--theme-rgb), 0.09);
+  box-shadow: inset 0 0 40px -16px rgba(var(--theme-rgb), 0.55);
+}
+
+.btn-primary {
+  border-color: rgba(var(--theme-rgb), 0.45);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.28), inset 0 -1px 0 rgba(0, 0, 0, 0.3), 0 0 22px -8px rgba(var(--theme-rgb), 0.7);
+}
+
+.form-input:focus,
+.ks-input:focus,
+.lock-input:focus { box-shadow: 0 0 0 2px var(--sb-border-focus), 0 0 22px -6px rgba(var(--theme-rgb), 0.8); }
+
+.tab-btn[aria-selected="true"],
+.tab-btn.active { border-bottom-color: rgb(var(--theme-rgb)); }
+
+.sidebar-badge { background: rgb(var(--theme-rgb)); }
+.pipeline-step-num { color: rgb(var(--theme-rgb)); }
+
+/* ---------- Glass fallbacks ---------- */
+/* No backdrop-filter support: denser panes so text stays crisp over the sky */
+@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
+  .glass-sidebar,
+  .panel-card,
+  .pipeline-card,
+  .search-pill-box,
+  .session-pill,
+  .app-footer-pill,
+  .theme-switcher { background: rgba(14, 17, 24, 0.9); }
+}
+
+/* Phones, tablets and users who ask for less transparency or motion: no live blur, no glint */
+@media (hover: none) and (pointer: coarse), (prefers-reduced-transparency: reduce) {
+  .glass-sidebar,
+  .panel-card,
+  .pipeline-card,
+  .search-pill-box,
+  .session-pill,
+  .app-footer-pill {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: rgba(14, 17, 24, 0.9);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .theme-option.is-active::after,
+  .sidebar-nav-item.active::after { animation: none; display: none; }
 }

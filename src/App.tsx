@@ -13,6 +13,10 @@ import {
   Layers,
   Sparkles,
   ArrowRight,
+  Moon,
+  Earth,
+  Orbit,
+  Binary,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { EncryptPanel } from './ui/components/EncryptPanel';
@@ -27,8 +31,9 @@ import { EmailConfirmationBanner, EmailConfirmationGate } from './ui/components/
 import { ToastViewport } from './ui/components/common/Toast';
 import { SessionPill } from './ui/components/common/SessionPill';
 import { PipelineCard } from './ui/components/common/PipelineCard';
-import { useClock } from './ui/hooks/useClock';
 import { HalftoneSphere } from './ui/components/common/HalftoneSphere';
+import { BACKDROPS, applyBackdrop, loadBackdrop, saveBackdrop } from './ui/backdrop';
+import type { Backdrop } from './ui/backdrop';
 
 export type NavigationSection =
   | 'encrypt'
@@ -38,12 +43,25 @@ export type NavigationSection =
   | 'shared-by-me'
   | 'libraries-coming-soon';
 
-/** Time-of-day greeting. Owns the clock so only this text re-renders as the hour changes. */
-const Greeting: React.FC<{ name?: string }> = ({ name }) => {
-  const h = useClock().getHours();
-  const text = h < 5 ? 'Good night' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
-  return <>{name ? `${text}, ${name}` : text}</>;
-};
+// Orbit around the backdrop planet, in the planet's own 1000x1000 box (planet radius 500), so it
+// stays centred on the globe at any size. The rocket sits on it, nose along the direction of travel.
+const ORBIT = { rx: 640, ry: 590 };
+const ROCKET = (() => {
+  const t = (26 * Math.PI) / 180;
+  const heading = (Math.atan2(-ORBIT.ry * Math.cos(t), -ORBIT.rx * Math.sin(t)) * 180) / Math.PI;
+  return {
+    x: +(500 + ORBIT.rx * Math.cos(t)).toFixed(1),
+    y: +(500 - ORBIT.ry * Math.sin(t)).toFixed(1),
+    heading: +heading.toFixed(1),
+  };
+})();
+
+const BACKDROP_OPTIONS: ReadonlyArray<{ id: Backdrop; label: string; Icon: LucideIcon }> = [
+  { id: 'moon', label: 'Moon', Icon: Moon },
+  { id: 'earth', label: 'Earth', Icon: Earth },
+  { id: 'mars', label: 'Mars', Icon: Orbit },
+  { id: 'binary', label: 'Binary', Icon: Binary },
+];
 
 const AppContent: React.FC = () => {
   const [activeSection, setActiveSection] = useState<NavigationSection>('encrypt');
@@ -51,6 +69,13 @@ const AppContent: React.FC = () => {
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('register');
   // Token from an emailed password-reset link (/#reset-token=...). Read once, then scrubbed from the URL.
   const [resetLinkToken, setResetLinkToken] = useState<string>('');
+  // Night-sky backdrop (allowlisted, device-local)
+  const [backdrop, setBackdrop] = useState<Backdrop>(loadBackdrop);
+  const chooseBackdrop = (value: Backdrop) => {
+    setBackdrop(value);
+    saveBackdrop(value);
+    applyBackdrop(value);
+  };
 
   useEffect(() => {
     const match = window.location.hash.match(/^#reset-token=([^&]+)/);
@@ -336,18 +361,28 @@ const AppContent: React.FC = () => {
     </button>
   );
 
-  // Hero call to action: open the active panel's file picker (inside the click, so browsers allow it)
-  const openFilePicker = (section: NavigationSection) => {
-    const panel = document.getElementById(`panel-${section}`);
-    const input = panel?.querySelector<HTMLInputElement>('input[type="file"]');
-    if (input) input.click();
-    else panel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-  };
-
-  const showHero = activeSection === 'encrypt' || activeSection === 'decrypt';
-
   return (
     <div className="app-viewport">
+      {/* Fixed backdrop: painted once, composited on scroll */}
+      <div className={`sky-layer is-${backdrop}`} aria-hidden="true">
+        <HalftoneSphere mode={backdrop} className="sky-planet" />
+        {/* Orbit centred on the planet (same square box), with a rocket parked on it */}
+        <svg className="sky-orbit" viewBox="0 0 1000 1000">
+          <g transform="rotate(-5 500 500)">
+            <ellipse cx="500" cy="500" rx={ORBIT.rx} ry={ORBIT.ry} />
+            <g className="sky-rocket" transform={`translate(${ROCKET.x} ${ROCKET.y}) rotate(${ROCKET.heading}) scale(1.35)`}>
+              <g className="sky-rocket-flame">
+                <path d="M-11 -3.6 Q-22 -6 -34 0 Q-22 6 -11 3.6 Z" fill="#ff8a3d" />
+                <path d="M-11 -2 Q-18 -3 -25 0 Q-18 3 -11 2 Z" fill="#ffe7a3" />
+              </g>
+              <path d="M-5 -6 L-14 -13 L-11 -5 Z M-5 6 L-14 13 L-11 5 Z" className="sky-rocket-fin" />
+              <path d="M16 0 C11 -7 2 -8 -8 -6.5 L-11 -4.5 L-11 4.5 L-8 6.5 C2 8 11 7 16 0 Z" className="sky-rocket-body" />
+              <circle cx="3" cy="0" r="2.6" className="sky-rocket-window" />
+            </g>
+          </g>
+        </svg>
+      </div>
+
       <div className="glass-window">
         {/* Floating sidebar */}
         <aside className="glass-sidebar" aria-label="Main Navigation">
@@ -539,54 +574,27 @@ const AppContent: React.FC = () => {
             </div>
 
             <div className="topbar-actions">
+              <div className="theme-switcher" role="group" aria-label="Theme">
+                {BACKDROPS.map((id) => {
+                  const option = BACKDROP_OPTIONS.find((o) => o.id === id)!;
+                  return (
+                    <button
+                      type="button"
+                      key={id}
+                      className={`theme-option${backdrop === id ? ' is-active' : ''}`}
+                      onClick={() => chooseBackdrop(id)}
+                      aria-pressed={backdrop === id}
+                      title={`${option.label} theme`}
+                    >
+                      <option.Icon size={15} aria-hidden="true" />
+                      <span>{option.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
               <SessionPill signedIn={Boolean(user)} />
             </div>
           </div>
-
-          {showHero && (
-            <section className="hero-stage" aria-labelledby="hero-title">
-              <div className="hero-sky" aria-hidden="true">
-                <HalftoneSphere className="hero-sphere" />
-                <svg className="hero-orbit" viewBox="0 0 1000 400" preserveAspectRatio="none">
-                  <ellipse cx="500" cy="200" rx="470" ry="120" />
-                  <circle className="hero-orbit-node" cx="925" cy="248" r="4" />
-                </svg>
-              </div>
-
-              <div className="hero-copy">
-                <h1 id="hero-title" className="hero-title">
-                  <Greeting name={user?.username} />
-                </h1>
-                <p className="hero-role">
-                  {activeSection === 'encrypt' ? 'Encrypt · on this device' : 'Decrypt · on this device'}
-                </p>
-                <p className="hero-sub">
-                  {activeSection === 'encrypt'
-                    ? 'Seal any file with AES-256-GCM before it leaves this browser. The server only ever stores ciphertext.'
-                    : 'Open a .sbox container with its key. Integrity is verified and the original bytes are restored locally.'}
-                </p>
-                <div className="hero-actions">
-                  <button type="button" className="btn btn-primary hero-btn" onClick={() => openFilePicker(activeSection)}>
-                    <span>{activeSection === 'encrypt' ? 'Choose files' : 'Choose .sbox file'}</span>
-                    {activeSection === 'encrypt' ? <Lock size={16} aria-hidden="true" /> : <Unlock size={16} aria-hidden="true" />}
-                  </button>
-                  <button
-                    type="button"
-                    className="btn btn-secondary hero-btn"
-                    onClick={() => setActiveSection(activeSection === 'encrypt' ? 'decrypt' : 'encrypt')}
-                  >
-                    {activeSection === 'encrypt' ? 'Decrypt a file' : 'Encrypt files'}
-                  </button>
-                </div>
-                <p className="hero-status">
-                  <span className="hero-status-dot" aria-hidden="true" />
-                  {user
-                    ? `Keys stay on this device · ${sharedWithMeList.length} received · ${sharedByMeList.length} sent`
-                    : 'Keys stay on this device · guest mode'}
-                </p>
-              </div>
-            </section>
-          )}
 
           {/* Active View Display */}
           <section id={`panel-${activeSection}`} role="region" aria-label="Active section">

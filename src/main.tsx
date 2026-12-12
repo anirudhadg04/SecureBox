@@ -2,6 +2,10 @@ import React from 'react';
 import ReactDOM from 'react-dom/client';
 import App from './App';
 import './index.css';
+import { applyBackdrop, loadBackdrop } from './ui/backdrop';
+
+// Theme the page (allowlisted value, data attribute only) before first paint to avoid a flash.
+applyBackdrop(loadBackdrop());
 
 const rootElement = document.getElementById('root');
 
