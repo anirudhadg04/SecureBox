@@ -26,6 +26,7 @@ import { RecoveryKitModal } from './ui/components/RecoveryKitModal';
 import { AuthProvider, useAuth } from './ui/context/AuthContext';
 import { api, SharedDocumentItem, SharedByMeDocumentItem } from './services/api';
 import { Banner } from './ui/components/common/Banner';
+import { EmailConfirmationBanner, EmailConfirmationGate } from './ui/components/EmailVerification';
 import { ToastViewport } from './ui/components/common/Toast';
 import { SessionPill } from './ui/components/common/SessionPill';
 import { PipelineCard } from './ui/components/common/PipelineCard';
@@ -64,6 +65,27 @@ const AppContent: React.FC = () => {
     window.history.replaceState(null, '', window.location.pathname + window.location.search);
   }, []);
 
+  // Emailed confirmation link (/#verify-email=...): confirmed here, then scrubbed from the URL.
+  const [verifyNotice, setVerifyNotice] = useState<{ ok: boolean; text: string } | null>(null);
+  useEffect(() => {
+    const match = window.location.hash.match(/^#verify-email=([^&]+)/);
+    if (!match) return;
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    let token: string;
+    try {
+      token = decodeURIComponent(match[1]);
+    } catch {
+      setVerifyNotice({ ok: false, text: 'This confirmation link is invalid.' });
+      return;
+    }
+    api.verifyEmail(token)
+      .then((res) => {
+        setVerifyNotice({ ok: true, text: res.message });
+        void refreshUser().catch(() => {});
+      })
+      .catch((err) => setVerifyNotice({ ok: false, text: err instanceof Error ? err.message : 'Could not confirm your email.' }));
+  }, []);
+
   // Contextual search state
   const [searchQuery, setSearchQuery] = useState<string>('');
   const searchInputRef = useRef<HTMLInputElement>(null);
@@ -83,7 +105,10 @@ const AppContent: React.FC = () => {
     logoutNotice,
     clearLogoutNotice,
     sessionEpoch,
+    refreshUser,
   } = useAuth();
+  // Vault and sharing stay closed until the account's email is confirmed (the server enforces it too).
+  const vaultLocked = user?.emailVerified === false;
 
   const userRef = useRef<typeof user>(user);
   userRef.current = user;
@@ -105,7 +130,7 @@ const AppContent: React.FC = () => {
 
   // Load real sharing records when authenticated, update reactively on shares-updated event
   const loadSharingData = React.useCallback(() => {
-    if (!user) {
+    if (!user || user.emailVerified === false) {
       setSharedWithMeList([]);
       setSharedByMeList([]);
       setSelectedCollaborator(null);
@@ -681,6 +706,21 @@ const AppContent: React.FC = () => {
               </div>
             )}
 
+            {verifyNotice && (
+              <div className="email-confirm-banner">
+                <Banner variant={verifyNotice.ok ? 'success' : 'error'} title={verifyNotice.ok ? 'Email confirmed' : 'Confirmation failed'}>
+                  <span>{verifyNotice.text}</span>{' '}
+                  <button type="button" className="link-btn" onClick={() => setVerifyNotice(null)}>Dismiss</button>
+                </Banner>
+              </div>
+            )}
+
+            <EmailConfirmationBanner />
+
+            {vaultLocked && (activeSection === 'vault' || activeSection === 'shared-with-me' || activeSection === 'shared-by-me') && (
+              <EmailConfirmationGate />
+            )}
+
             {activeSection === 'encrypt' && (
               <EncryptPanel
                 key={`encrypt-${sessionEpoch}-${user?.id || 'guest'}`}
@@ -696,7 +736,7 @@ const AppContent: React.FC = () => {
               />
             )}
 
-            {activeSection === 'vault' && user && (
+            {activeSection === 'vault' && user && !vaultLocked && (
               <VaultPanel
                 key={`vault-${sessionEpoch}-${user.id}`}
                 externalSearchQuery={searchQuery}
@@ -711,7 +751,7 @@ const AppContent: React.FC = () => {
               />
             )}
 
-            {activeSection === 'shared-with-me' && user && (
+            {activeSection === 'shared-with-me' && user && !vaultLocked && (
               <VaultPanel
                 key={`shared-with-${sessionEpoch}-${user.id}`}
                 externalSearchQuery={searchQuery}
@@ -725,7 +765,7 @@ const AppContent: React.FC = () => {
               />
             )}
 
-            {activeSection === 'shared-by-me' && user && (
+            {activeSection === 'shared-by-me' && user && !vaultLocked && (
               <VaultPanel
                 key={`shared-by-${sessionEpoch}-${user.id}`}
                 externalSearchQuery={searchQuery}

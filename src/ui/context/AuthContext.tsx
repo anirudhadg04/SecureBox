@@ -1,4 +1,4 @@
-import React, { createContext, useContext, useEffect, useState } from 'react';
+import React, { createContext, useCallback, useContext, useEffect, useState } from 'react';
 import { api, Credential, KeyParams, User } from '../../services/api';
 import {
   derivePasswordKeys,
@@ -82,6 +82,8 @@ interface AuthContextType {
   sessionEpoch: number;
   logoutNotice: string | null;
   clearLogoutNotice: () => void;
+  /** Re-reads the signed-in account from the server (e.g. after its email was confirmed); keys untouched. */
+  refreshUser: () => Promise<void>;
   login: (identifier: string, password: string) => Promise<void>;
   register: (username: string, email: string, password: string) => Promise<void>;
   /** Completes an emailed password reset; derives the new credentials in the browser. */
@@ -765,6 +767,17 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
+  const refreshUser = useCallback(async () => {
+    const current = userRef.current;
+    if (!current) return;
+    const { user: fresh } = await api.getMe();
+    // Only update the same account; a different or missing one is handled by the session checks.
+    if (fresh && userRef.current?.id === fresh.id) {
+      userRef.current = fresh;
+      setUser(fresh);
+    }
+  }, []);
+
   const register = async (username: string, email: string, password: string) => {
     if (password.length < 8 || password.length > 128) throw new Error('Password must be between 8 and 128 characters.');
     const opId = ++authOpIdRef.current;
@@ -894,6 +907,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
         sessionEpoch,
         logoutNotice,
         clearLogoutNotice,
+        refreshUser,
         login,
         register,
         completePasswordReset,

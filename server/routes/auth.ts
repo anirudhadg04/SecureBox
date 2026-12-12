@@ -12,6 +12,7 @@ import {
 import { audit } from '../audit.js';
 import { buildPasswordResetEmail, canSendMail, sendMail } from '../mailer.js';
 import { notifySecurityEvent } from '../notify.js';
+import { confirmEmailToken, isEmailVerified, issueVerification } from '../emailVerification.js';
 import {
   decoyKdf,
   getKeyParams,
@@ -127,6 +128,9 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
     setSessionCookie(res, sessionToken);
     audit(req, { userId, action: 'auth.register', resourceType: 'user', resourceId: userId, status: 'success' });
 
+    // Confirmation link (only when this deployment can send email; see ../emailVerification).
+    const verificationSent = await issueVerification(db, { id: userId, email: cleanEmail }, now).catch(() => false);
+
     res.status(201).json({
       user: {
         id: userId,
@@ -134,7 +138,9 @@ authRouter.post('/register', authLimiter, async (req: AuthenticatedRequest, res:
         email: cleanEmail,
         role: 'user',
         storageQuotaBytes: quotaBytes,
+        emailVerified: isEmailVerified(null),
       },
+      verificationSent,
       csrfToken,
       keyParams: { authKdf: kdf, vaultKeyWrap },
     });
@@ -183,7 +189,7 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
 
   try {
     const user = await db.prepare(`
-      SELECT id, username, email, password_hash, password_salt, role, storage_quota_bytes, auth_kdf, vault_key_wrap
+      SELECT id, username, email, password_hash, password_salt, role, storage_quota_bytes, auth_kdf, vault_key_wrap, email_verified_at
       FROM users
       WHERE lower(username) = ? OR lower(email) = ?
     `).get(cleanIdentifier, cleanIdentifier) as {
@@ -196,6 +202,7 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
       storage_quota_bytes: number;
       auth_kdf: string | null;
       vault_key_wrap: string | null;
+      email_verified_at: number | null;
     } | undefined;
 
     if (!user) {
@@ -246,6 +253,7 @@ authRouter.post('/login', authLimiter, async (req: AuthenticatedRequest, res: Re
         email: user.email,
         role: user.role,
         storageQuotaBytes: user.storage_quota_bytes,
+        emailVerified: isEmailVerified(user.email_verified_at),
       },
       csrfToken,
       keyParams: keyParamsFor(user),
@@ -346,6 +354,45 @@ authRouter.get('/me', async (req: AuthenticatedRequest, res: Response): Promise<
     user: req.user,
     csrfToken: req.csrfToken,
   });
+});
+
+/**
+ * POST /api/auth/verify-email   { token }
+ * Opens a confirmation link. Works without a session (the link may be opened on another device).
+ */
+authRouter.post('/verify-email', authLimiter, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const token = req.body?.token;
+  if (typeof token !== 'string' || token.length < 16 || token.length > 256) {
+    res.status(400).json({ error: 'This confirmation link is invalid.' });
+    return;
+  }
+  const userId = await confirmEmailToken(token);
+  if (!userId) {
+    audit(req, { action: 'auth.email_verify', resourceType: 'user', status: 'failure', details: { reason: 'invalid_or_expired' } });
+    res.status(400).json({ error: 'This confirmation link is invalid or has expired. Sign in and send a new one.' });
+    return;
+  }
+  audit(req, { userId, action: 'auth.email_verify', resourceType: 'user', resourceId: userId, status: 'success' });
+  res.json({ message: 'Email confirmed. Your vault is ready.' });
+});
+
+/**
+ * POST /api/auth/resend-verification
+ * Sends a fresh confirmation link to the signed-in account (limited per account).
+ */
+authRouter.post('/resend-verification', authLimiter, requireAuth, requireCsrf, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  const user = req.user!;
+  if (user.emailVerified) {
+    res.json({ message: 'Your email is already confirmed.', alreadyVerified: true });
+    return;
+  }
+  const sent = await issueVerification(getDatabase(), { id: user.id, email: user.email });
+  if (!sent) {
+    res.status(429).json({ error: 'Too many confirmation emails. Please wait 15 minutes and try again.' });
+    return;
+  }
+  audit(req, { userId: user.id, action: 'auth.email_verify_resend', resourceType: 'user', resourceId: user.id, status: 'success' });
+  res.json({ message: `A new confirmation link was sent to ${user.email}.` });
 });
 
 /** Whether this deployment can deliver password-reset links (SMTP set up, or the dev preview). */

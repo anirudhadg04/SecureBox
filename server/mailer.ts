@@ -108,3 +108,35 @@ export function buildPasswordResetEmail(to: string, rawToken: string, ttlMinutes
 
   return { to, subject: 'Reset your SecureBox password', text, html };
 }
+
+/** Email-confirmation link; the token rides in the fragment for the same reason as reset links. */
+export function buildVerificationLink(rawToken: string): string {
+  return `${getAppBaseUrl()}/#verify-email=${encodeURIComponent(rawToken)}`;
+}
+
+export function buildVerificationEmail(to: string, rawToken: string, ttlHours: number): MailMessage {
+  const link = buildVerificationLink(rawToken);
+  const text = [
+    'Welcome to SecureBox. Confirm this is your email address to start using your vault:',
+    link,
+    '',
+    `The link expires in ${ttlHours} hours and can be used once.`,
+    '',
+    "If you didn't create a SecureBox account, ignore this email.",
+  ].join('\n');
+
+  const html = `<!DOCTYPE html>
+<html><body style="font-family:-apple-system,Segoe UI,Roboto,sans-serif;background:#f5f6f8;padding:24px;color:#1f2933">
+  <div style="max-width:480px;margin:0 auto;background:#ffffff;border-radius:8px;padding:28px">
+    <h2 style="margin-top:0">Confirm your email</h2>
+    <p>Welcome to SecureBox. Confirm this is your email address to start using your vault.</p>
+    <p style="text-align:center;margin:28px 0">
+      <a href="${link}" style="background:#2563eb;color:#ffffff;padding:12px 22px;border-radius:6px;text-decoration:none;font-weight:600">Confirm email</a>
+    </p>
+    <p style="font-size:13px;color:#52606d">This link expires in ${ttlHours} hours and can be used once.</p>
+    <p style="font-size:13px;color:#52606d">If you didn't create a SecureBox account, ignore this email.</p>
+  </div>
+</body></html>`;
+
+  return { to, subject: 'Confirm your SecureBox email', text, html };
+}

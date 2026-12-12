@@ -2,6 +2,7 @@ import express, { Router, Response } from 'express';
 import crypto from 'crypto';
 import { Transform } from 'stream';
 import { getDatabase, type Db } from '../db.js';
+import { requireVerifiedEmail } from '../emailVerification.js';
 import { generateUuid, isValidKekEnvelopePayload } from '../crypto.js';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware.js';
 import { audit } from '../audit.js';
@@ -19,6 +20,9 @@ import {
 } from '../blobstore.js';
 
 export const documentsRouter = Router();
+
+// The vault is unavailable until the account's email is confirmed (see ../emailVerification).
+documentsRouter.use(requireVerifiedEmail);
 
 // Re-exported for existing importers; the helpers live in ../storage.
 export { getStorageDir, resolveStoragePath } from '../storage.js';

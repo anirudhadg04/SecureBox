@@ -1,6 +1,7 @@
 import { Request, Response, NextFunction } from 'express';
 import { getDatabase } from './db.js';
 import { hashToken } from './crypto.js';
+import { isEmailVerified } from './emailVerification.js';
 
 export interface AuthenticatedUser {
   id: string;
@@ -8,6 +9,8 @@ export interface AuthenticatedUser {
   email: string;
   role: string;
   storageQuotaBytes: number;
+  /** False only while email confirmation is required and the link has not been opened yet. */
+  emailVerified: boolean;
 }
 
 export interface AuthenticatedRequest extends Request {
@@ -30,7 +33,7 @@ export async function sessionMiddleware(req: AuthenticatedRequest, res: Response
 
   const now = Date.now();
   const row = (await db.prepare(`
-    SELECT s.id AS session_id, s.csrf_token, s.expires_at, u.id AS user_id, u.username, u.email, u.role, u.storage_quota_bytes
+    SELECT s.id AS session_id, s.csrf_token, s.expires_at, u.id AS user_id, u.username, u.email, u.role, u.storage_quota_bytes, u.email_verified_at
     FROM sessions s
     JOIN users u ON s.user_id = u.id
     WHERE s.session_token_hash = ? AND s.expires_at > ?
@@ -43,6 +46,7 @@ export async function sessionMiddleware(req: AuthenticatedRequest, res: Response
     email: string;
     role: string;
     storage_quota_bytes: number;
+    email_verified_at: number | null;
   } | undefined;
 
   if (!row) {
@@ -60,6 +64,7 @@ export async function sessionMiddleware(req: AuthenticatedRequest, res: Response
     email: row.email,
     role: row.role,
     storageQuotaBytes: row.storage_quota_bytes,
+    emailVerified: isEmailVerified(row.email_verified_at),
   };
   req.sessionId = row.session_id;
   req.csrfToken = row.csrf_token;

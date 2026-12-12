@@ -3371,3 +3371,15 @@ body { background: var(--sb-background) var(--sb-bg-gradient) fixed; }
 }
 
 .topbar-icon-btn { width: 48px; height: 48px; border-radius: 18px; }
+
+/* ---- Email confirmation (banner, actions, vault gate) ---- */
+.email-confirm-banner { margin-bottom: 16px; }
+.email-confirm-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 12px; }
+.email-confirm-actions .btn { display: inline-flex; align-items: center; gap: 8px; }
+.email-confirm-msg { margin: 10px 0 0; font-size: 0.875rem; opacity: 0.9; }
+.email-confirm-msg.is-ok { color: var(--sb-success, inherit); }
+.email-confirm-gate { text-align: center; padding: 48px 24px; }
+.email-confirm-gate .email-confirm-actions { justify-content: center; }
+.email-confirm-gate .panel-subtitle { max-width: 520px; margin: 8px auto 0; }
+.email-confirm-icon { color: var(--sb-primary); margin: 0 auto 16px; opacity: 0.85; }
+.link-btn { background: none; border: none; padding: 0 2px; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }

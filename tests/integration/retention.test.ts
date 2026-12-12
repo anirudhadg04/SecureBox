@@ -43,11 +43,29 @@ async function resetPasswordByEmail(email: string, newPassword: string) {
   }
 }
 
+/**
+ * Opens the confirmation link emailed at sign-up (mail is on in this file, so the vault requires a
+ * confirmed email), then drops that message so assertions about later mail are unaffected.
+ */
+async function confirmEmail(email: string) {
+  const isConfirmation = (m: MailMessage) => m.to === email && m.subject === 'Confirm your SecureBox email';
+  for (let i = 0; i < 50 && !outbox.some(isConfirmation); i++) await new Promise((r) => setTimeout(r, 10));
+  const mail = outbox.find(isConfirmation);
+  expect(mail).toBeDefined();
+  const token = decodeURIComponent(mail!.text.match(/#verify-email=([A-Za-z0-9%_-]+)/)![1]);
+  const res = await realFetch(`${h.baseUrl}/api/auth/verify-email`, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ token }),
+  });
+  expect(res.status).toBe(200);
+  outbox = outbox.filter((m) => !isConfirmation(m));
+}
+
 /** Signs up in the browser and stores one document; returns its id and key. */
 async function signUpWithDocument(name: string, text = 'retained notes') {
   await h.mount();
   await h.run((c) => c.register(name, `${name}@test.example`, PASSWORD));
   await h.waitFor(() => h.ctx().isVaultUnlocked);
+  await confirmEmail(`${name}@test.example`);
   const uid = h.ctx().user!.id;
   const bytes = new TextEncoder().encode(text);
   const enc = await encryptDocument(bytes, { originalName: 'n.txt', mimeType: 'text/plain', size: bytes.length });
@@ -98,6 +116,7 @@ describe('Retention: soft delete, restore points, purge', () => {
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(registrationBody(bobName, `${bobName}@test.example`, bobReg)),
     });
     const bobBody = await bobRes.json();
+    await confirmEmail(`${bobName}@test.example`);
     const bobHeaders = { 'Content-Type': 'application/json', Cookie: bobRes.headers.getSetCookie().map((c) => c.split(';')[0]).join('; '), 'X-SecureBox-CSRF': bobBody.csrfToken };
     const bobPair = await crypto.subtle.generateKey({ name: 'ECDH', namedCurve: 'P-256' }, true, ['deriveBits']);
     await realFetch(`${h.baseUrl}/api/sharing/keypair`, {

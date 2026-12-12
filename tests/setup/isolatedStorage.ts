@@ -37,6 +37,9 @@ process.env.DATABASE_URL = `file:${process.env.DATABASE_PATH}`;
 delete process.env.TURSO_DATABASE_URL;
 delete process.env.DATABASE_AUTH_TOKEN;
 delete process.env.TURSO_AUTH_TOKEN;
+// Likewise never send real email from a developer's .env SMTP settings (empty, so dotenv keeps
+// them unset-equivalent). Tests that need mail install a fake sender with setMailSenderForTesting.
+for (const key of ['SMTP_HOST', 'SMTP_USER', 'SMTP_PASS', 'SMTP_FROM']) process.env[key] = '';
 process.env.VAULT_STORAGE_DIR = path.join(dir, 'vault_storage');
 // The suite was written against a 100 MB per-account quota (e.g. a 60 MiB upload must fit);
 // the 25 MB production default is covered by its own test.

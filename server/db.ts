@@ -556,6 +556,24 @@ export async function initSchema(db: Db): Promise<void> {
   // document uploaded only to be sent (share_only = 1) is removed once none of its shares is active.
   await migrateAddColumn(db, 'document_shares', 'expires_at', 'INTEGER');
   await migrateAddColumn(db, 'documents', 'share_only', 'INTEGER NOT NULL DEFAULT 0');
+
+  // Email confirmation (see ./emailVerification). Accounts that existed before this column were
+  // never asked to confirm, so they are treated as confirmed instead of being locked out.
+  if (await migrateAddColumn(db, 'users', 'email_verified_at', 'INTEGER')) {
+    await db.exec(`UPDATE users SET email_verified_at = created_at WHERE email_verified_at IS NULL`);
+  }
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS email_verifications (
+      id TEXT PRIMARY KEY,
+      user_id TEXT NOT NULL,
+      token_hash TEXT UNIQUE NOT NULL,
+      expires_at INTEGER NOT NULL,
+      used INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_email_verifications_user ON email_verifications(user_id);
+  `);
 }
 
 /** Idempotent ALTER TABLE ADD COLUMN for databases created before a column existed. */

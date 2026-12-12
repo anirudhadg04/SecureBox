@@ -4,6 +4,7 @@ import type { Server } from 'http';
 import type { Request, Response } from 'express';
 import { createApp } from '../../server';
 import { getDatabase } from '../../server/db';
+import { setMailSenderForTesting } from '../../server/mailer';
 import { recordAuditLog, sanitizeAuditDetails } from '../../server/audit';
 import {
   createRateLimiter,
@@ -224,6 +225,9 @@ describe('Stage 2: audit logging & backend hardening', () => {
   describe('dev reset-token exposure gating', () => {
     const prevEnv = process.env.NODE_ENV;
     const prevFlag = process.env.SECUREBOX_DEV_RESET_PREVIEW;
+    // Mail is available (a fake sender), so forgot-password runs its normal path in every case.
+    beforeAll(() => setMailSenderForTesting(async () => {}));
+    afterAll(() => setMailSenderForTesting(null));
     afterEach(() => {
       process.env.NODE_ENV = prevEnv;
       if (prevFlag === undefined) delete process.env.SECUREBOX_DEV_RESET_PREVIEW;

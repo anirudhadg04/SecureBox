@@ -1,11 +1,16 @@
 import { Router, Response } from 'express';
 import { getDatabase } from '../db.js';
+import { requireVerifiedEmail } from '../emailVerification.js';
 import { generateUuid, isValidKekEnvelopePayload } from '../crypto.js';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware.js';
 import { audit } from '../audit.js';
 import { activeShare, LIVE_DOC, purgeSharedFiles, shareTtlMs, usedBytes } from '../retention.js';
 
 export const sharingRouter = Router();
+
+// Sending and receiving files needs a confirmed email. The account's own sharing keypair
+// (/keypair...) stays available: it is set up during sign-up, before the link can be opened.
+sharingRouter.use((req, res, next) => (req.path.startsWith('/keypair') ? next() : requireVerifiedEmail(req, res, next)));
 
 interface EcPublicJwk {
   kty: 'EC';

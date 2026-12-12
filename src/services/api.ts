@@ -14,6 +14,8 @@ export interface User {
   email: string;
   role: string;
   storageQuotaBytes: number;
+  /** False while the account's email is unconfirmed (vault and sharing are refused until then). */
+  emailVerified?: boolean;
 }
 
 export interface VaultDocument {
@@ -278,6 +280,18 @@ export class ApiService {
     } catch {
       return { user: null };
     }
+  }
+
+  /** Opens an emailed confirmation link (no session needed: it may be opened on another device). */
+  async verifyEmail(token: string): Promise<{ message: string }> {
+    return this.request<{ message: string }>('/api/auth/verify-email', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  async resendVerification(): Promise<{ message: string; alreadyVerified?: boolean }> {
+    return this.request<{ message: string; alreadyVerified?: boolean }>('/api/auth/resend-verification', { method: 'POST' });
   }
 
   /** Deployment-wide features (e.g. whether password-reset emails can be sent). */
