@@ -8,8 +8,6 @@ import {
   Search,
   Share2,
   ShieldCheck,
-  Check,
-  KeyRound,
   Users,
   X,
   Layers,
@@ -30,6 +28,7 @@ import { ToastViewport } from './ui/components/common/Toast';
 import { SessionPill } from './ui/components/common/SessionPill';
 import { PipelineCard } from './ui/components/common/PipelineCard';
 import { useClock } from './ui/hooks/useClock';
+import { HalftoneSphere } from './ui/components/common/HalftoneSphere';
 
 export type NavigationSection =
   | 'encrypt'
@@ -337,6 +336,14 @@ const AppContent: React.FC = () => {
     </button>
   );
 
+  // Hero call to action: open the active panel's file picker (inside the click, so browsers allow it)
+  const openFilePicker = (section: NavigationSection) => {
+    const panel = document.getElementById(`panel-${section}`);
+    const input = panel?.querySelector<HTMLInputElement>('input[type="file"]');
+    if (input) input.click();
+    else panel?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   const showHero = activeSection === 'encrypt' || activeSection === 'decrypt';
 
   return (
@@ -537,36 +544,48 @@ const AppContent: React.FC = () => {
           </div>
 
           {showHero && (
-            <header className="hero-row">
-              <div>
-                <span className="hero-eyebrow">
-                  {activeSection === 'encrypt' ? 'Encrypt · on this device' : 'Decrypt · on this device'}
-                </span>
-                <h1 className="hero-title">
+            <section className="hero-stage" aria-labelledby="hero-title">
+              <div className="hero-sky" aria-hidden="true">
+                <HalftoneSphere className="hero-sphere" />
+                <svg className="hero-orbit" viewBox="0 0 1000 400" preserveAspectRatio="none">
+                  <ellipse cx="500" cy="200" rx="470" ry="120" />
+                  <circle className="hero-orbit-node" cx="925" cy="248" r="4" />
+                </svg>
+              </div>
+
+              <div className="hero-copy">
+                <h1 id="hero-title" className="hero-title">
                   <Greeting name={user?.username} />
                 </h1>
+                <p className="hero-role">
+                  {activeSection === 'encrypt' ? 'Encrypt · on this device' : 'Decrypt · on this device'}
+                </p>
                 <p className="hero-sub">
                   {activeSection === 'encrypt'
-                    ? 'Files are encrypted in this browser before anything is saved or shared.'
-                    : 'Open a .sbox file with its key. Decryption happens entirely on this device.'}
+                    ? 'Seal any file with AES-256-GCM before it leaves this browser. The server only ever stores ciphertext.'
+                    : 'Open a .sbox container with its key. Integrity is verified and the original bytes are restored locally.'}
                 </p>
-              <ul className="hero-badges" aria-label="Protection status">
-                <li className="hero-badge is-ok">
-                  <Check size={14} strokeWidth={3} aria-hidden="true" />
-                  AES-256-GCM
-                </li>
-                <li className="hero-badge">
-                  <KeyRound size={14} aria-hidden="true" />
-                  Keys stay on this device
-                </li>
-                <li className="hero-badge">
-                  <Users size={14} aria-hidden="true" />
-                  {user ? `${sharedWithMeList.length} received · ${sharedByMeList.length} sent` : 'Guest mode'}
-                </li>
-              </ul>
+                <div className="hero-actions">
+                  <button type="button" className="btn btn-primary hero-btn" onClick={() => openFilePicker(activeSection)}>
+                    <span>{activeSection === 'encrypt' ? 'Choose files' : 'Choose .sbox file'}</span>
+                    {activeSection === 'encrypt' ? <Lock size={16} aria-hidden="true" /> : <Unlock size={16} aria-hidden="true" />}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-secondary hero-btn"
+                    onClick={() => setActiveSection(activeSection === 'encrypt' ? 'decrypt' : 'encrypt')}
+                  >
+                    {activeSection === 'encrypt' ? 'Decrypt a file' : 'Encrypt files'}
+                  </button>
+                </div>
+                <p className="hero-status">
+                  <span className="hero-status-dot" aria-hidden="true" />
+                  {user
+                    ? `Keys stay on this device · ${sharedWithMeList.length} received · ${sharedByMeList.length} sent`
+                    : 'Keys stay on this device · guest mode'}
+                </p>
               </div>
-              <div className="hero-moon" aria-hidden="true" />
-            </header>
+            </section>
           )}
 
           {/* Active View Display */}
