@@ -3383,3 +3383,26 @@ body { background: var(--sb-background) var(--sb-bg-gradient) fixed; }
 .email-confirm-gate .panel-subtitle { max-width: 520px; margin: 8px auto 0; }
 .email-confirm-icon { color: var(--sb-primary); margin: 0 auto 16px; opacity: 0.85; }
 .link-btn { background: none; border: none; padding: 0 2px; color: inherit; font: inherit; font-weight: 600; text-decoration: underline; cursor: pointer; }
+
+/* ---------- Phones & touch screens: smooth scrolling ----------
+   Mobile GPUs re-blur every frosted surface on every scroll frame, and repaint a fixed background
+   and animated blurred blobs behind it. Here the ambient blobs are kept but still, the page
+   background scrolls normally, and frosted blur is kept only for the modal backdrop (the page
+   behind a modal does not scroll). Layout, colours and components are unchanged. */
+@media (hover: none) and (pointer: coarse), (max-width: 768px) {
+  html,
+  .app-viewport { background-attachment: scroll; }
+
+  .lava-lamp-bg { contain: strict; transform: translateZ(0); }
+  .blob { animation: none; will-change: auto; }
+
+  *:not(.modal-backdrop),
+  *:not(.modal-backdrop)::before,
+  *:not(.modal-backdrop)::after {
+    backdrop-filter: none !important;
+    -webkit-backdrop-filter: none !important;
+  }
+
+  .hero-stars,
+  .pipeline-node { animation: none; }
+}

@@ -72,16 +72,72 @@ export interface PasswordKeys {
 const enc = new TextEncoder();
 const toHex = (b: Uint8Array) => Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
 
+type Argon2Input = { password: string; salt: Uint8Array; parallelism: number; iterations: number; memorySize: number };
+
+/** One shared worker, created on first use (or by prewarmArgon2). null: workers unavailable/broken. */
+let worker: Worker | null | undefined;
+let nextId = 0;
+const pending = new Map<number, { resolve: (root: Uint8Array) => void; reject: (err: Error) => void }>();
+
+function getWorker(): Worker | null {
+  if (worker !== undefined) return worker;
+  if (typeof Worker === 'undefined') return (worker = null);
+  try {
+    worker = new Worker(new URL('./argon2.worker.ts', import.meta.url), { type: 'module' });
+  } catch {
+    return (worker = null);
+  }
+  worker.onmessage = (e: MessageEvent<{ id: number; root?: Uint8Array; error?: string }>) => {
+    const job = pending.get(e.data.id);
+    if (!job) return;
+    pending.delete(e.data.id);
+    if (e.data.root) job.resolve(e.data.root);
+    else job.reject(new Error(e.data.error || 'Argon2 failed'));
+  };
+  worker.onerror = () => {
+    // The worker could not load (blocked script, old browser): finish its jobs on the main thread.
+    worker?.terminate();
+    worker = null;
+    for (const [id, job] of pending) {
+      pending.delete(id);
+      job.reject(new WorkerUnavailable());
+    }
+  };
+  return worker;
+}
+
+class WorkerUnavailable extends Error {}
+
+/** Starts the Argon2 worker ahead of time (e.g. when the sign-up form opens), so it is ready on submit. */
+export function prewarmArgon2(): void {
+  getWorker();
+}
+
+/** Argon2id in a Web Worker, keeping the page responsive; on the main thread if no worker can run. */
+async function runArgon2(input: Argon2Input): Promise<Uint8Array> {
+  const w = getWorker();
+  if (w) {
+    try {
+      return await new Promise<Uint8Array>((resolve, reject) => {
+        const id = ++nextId;
+        pending.set(id, { resolve, reject });
+        w.postMessage({ id, ...input });
+      });
+    } catch (err) {
+      if (!(err instanceof WorkerUnavailable)) throw err;
+    }
+  }
+  return argon2id({ ...input, hashLength: 32, outputType: 'binary' });
+}
+
 export async function derivePasswordKeys(password: string, kdf: Argon2Params): Promise<PasswordKeys> {
   if (!password) throw new Error('Password required.');
-  const root = await argon2id({
+  const root = await runArgon2({
     password: password.normalize('NFC'),
     salt: base64ToBytes(kdf.salt),
     parallelism: kdf.parallelism,
     iterations: kdf.iterations,
     memorySize: kdf.memoryKiB,
-    hashLength: 32,
-    outputType: 'binary',
   });
   try {
     const base = await crypto.subtle.importKey('raw', root as BufferSource, 'HKDF', false, ['deriveBits', 'deriveKey']);

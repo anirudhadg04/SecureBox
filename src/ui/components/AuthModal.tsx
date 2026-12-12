@@ -1,10 +1,11 @@
-import React, { useState } from 'react';
+import React, { useEffect, useState } from 'react';
 import { Lock, ArrowRight, ShieldCheck, KeyRound, Eye, EyeOff } from 'lucide-react';
 import { useAuth } from '../context/AuthContext';
 import { Banner } from './common/Banner';
 import { api } from '../../services/api';
 import { useModalA11y } from '../hooks/useModalA11y';
 import { usePasswordResetAvailable } from '../hooks/usePasswordResetAvailable';
+import { prewarmArgon2 } from '../../core/crypto/passwordKdf';
 
 export type AuthModalMode = 'login' | 'register' | 'forgot';
 
@@ -34,6 +35,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', ini
   const [successMsg, setSuccessMsg] = useState<string | null>(null);
 
   const { login, register, completePasswordReset } = useAuth();
+
+  // Every form here derives keys with Argon2: start its worker while the user is typing.
+  useEffect(() => prewarmArgon2(), []);
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();

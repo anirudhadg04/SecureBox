@@ -199,7 +199,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
   };
 
-  const ensureSharingKeypair = async (explicitKek?: CryptoKey, explicitUserId?: string): Promise<CryptoKey | null> => {
+  /** `isNewAccount`: the account was just created, so there is no keypair to look up. */
+  const ensureSharingKeypair = async (explicitKek?: CryptoKey, explicitUserId?: string, isNewAccount = false): Promise<CryptoKey | null> => {
     const kek = explicitKek ?? masterKekRef.current;
     const uid = explicitUserId ?? userRef.current?.id;
     if (!kek || !uid) {
@@ -207,7 +208,7 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
     }
 
     try {
-      const existing = await api.getMyKeypair();
+      const existing = isNewAccount ? null : await api.getMyKeypair();
       if (existing) {
         let privateJwk: JsonWebKey;
         if (isKekEnvelope(existing.encryptedPrivateKey)) {
@@ -240,8 +241,8 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
    * `persist`: store the key for this browser session. Only a fresh unlock (password or recovery)
    * stores it; restoring a stored key must not re-store it, or reloads would reset its lifetime.
    */
-  const unlockWithKek = async (kek: CryptoKey, uid: string, persist = true): Promise<boolean> => {
-    const privKey = await ensureSharingKeypair(kek, uid);
+  const unlockWithKek = async (kek: CryptoKey, uid: string, persist = true, isNewAccount = false): Promise<boolean> => {
+    const privKey = await ensureSharingKeypair(kek, uid, isNewAccount);
     if (!privKey) return false;
     setMasterKek(kek);
     setVaultLockReason(null);
@@ -320,9 +321,9 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
    * so issue one (shown once, app-wide) whenever we hold the key that protects the vault.
    * Takes ownership of `vaultKeyBytes` and zeroes them.
    */
-  const issueKitIfMissing = async (vaultKeyBytes: Uint8Array, uid: string): Promise<void> => {
+  const issueKitIfMissing = async (vaultKeyBytes: Uint8Array, uid: string, isNewAccount = false): Promise<void> => {
     try {
-      const existing = await api.getRecoveryKit();
+      const existing = isNewAccount ? null : await api.getRecoveryKit();
       // A confirmed kit, or one another tab is showing right now, needs nothing from us.
       if (existing && (existing.confirmed || Date.now() - existing.createdAt < 10 * 60 * 1000)) return;
       const { record, output } = await buildRecoveryKit(vaultKeyBytes, uid, { mode: 'code' });
@@ -799,12 +800,13 @@ export const AuthProvider: React.FC<{ children: React.ReactNode }> = ({ children
       keyParamsRef.current = res.keyParams;
       setAuthState('authenticated');
       setSessionEpoch((prev) => prev + 1);
-      if (!(await unlockWithKek(await importMasterKekBytes(vaultKey), res.user.id))) {
+      // A brand-new account has no keypair or recovery kit yet: skip looking them up.
+      if (!(await unlockWithKek(await importMasterKekBytes(vaultKey), res.user.id, true, true))) {
         setVaultLockReason('not_unlocked');
         return;
       }
       // Issue a recovery code right away: in a zero-knowledge vault it is the only way back after a password reset.
-      if (opId === authOpIdRef.current) await issueKitIfMissing(vaultKey.slice(), res.user.id);
+      if (opId === authOpIdRef.current) await issueKitIfMissing(vaultKey.slice(), res.user.id, true);
     } finally {
       vaultKey.fill(0);
     }
