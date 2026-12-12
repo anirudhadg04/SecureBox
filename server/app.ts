@@ -13,7 +13,8 @@ import { recoveryRouter } from './routes/recovery.js';
 import { runMaintenance } from './retention.js';
 import { reportConfigProblems } from './configCheck.js';
 
-dotenv.config();
+// quiet: no "injected env (0) from .env" line on every serverless cold start (Vercel has no .env file).
+dotenv.config({ quiet: true });
 
 // Content-Security-Policy. Keep in sync with main.py. 'wasm-unsafe-eval' lets hash-wasm compile the
 // password KDF; data:/blob: cover the inline favicon and client-side download URLs.

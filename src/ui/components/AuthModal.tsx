@@ -4,6 +4,7 @@ import { useAuth } from '../context/AuthContext';
 import { Banner } from './common/Banner';
 import { api } from '../../services/api';
 import { useModalA11y } from '../hooks/useModalA11y';
+import { usePasswordResetAvailable } from '../hooks/usePasswordResetAvailable';
 
 export type AuthModalMode = 'login' | 'register' | 'forgot';
 
@@ -24,6 +25,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', ini
   const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [resetToken, setResetToken] = useState(initialResetToken);
+  const resetEmailAvailable = usePasswordResetAvailable();
   const [newPassword, setNewPassword] = useState('');
   const [confirmNewPassword, setConfirmNewPassword] = useState('');
 
@@ -133,7 +135,12 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', ini
         <p className='panel-subtitle'>
           {mode === 'login' && 'Zero-knowledge private storage and encrypted sharing.'}
           {mode === 'register' && 'Password hashed with PBKDF2-SHA512. No plaintext stored.'}
-          {mode === 'forgot' && (resetToken ? 'Choose a new password for your account.' : "We'll email you a single-use reset link.")}
+          {mode === 'forgot' &&
+            (resetToken
+              ? 'Choose a new password for your account.'
+              : resetEmailAvailable === false
+                ? 'Password reset by email is not set up on this site.'
+                : "We'll email you a single-use reset link.")}
         </p>
       </div>
 
@@ -341,7 +348,22 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', ini
           <Banner variant='warning' title='Zero-Knowledge Recovery Limit'>
             Resetting a forgotten password restores account login, but keys wrapped with your previous password cannot be decrypted with a new password.
           </Banner>
-          {!resetToken ? (
+          {!resetToken && resetEmailAvailable === false ? (
+            <div role='status' style={{ marginTop: '12px' }}>
+              <Banner variant='info' title='Email reset is not available'>
+                This site can't send password-reset emails yet, so a forgotten password can't be reset here. Contact the site
+                administrator. Your files stay encrypted and safe in the meantime.
+              </Banner>
+              <button
+                type='button'
+                className='btn btn-secondary'
+                style={{ width: '100%', justifyContent: 'center', marginTop: '12px' }}
+                onClick={() => { setMode('login'); setError(null); setSuccessMsg(null); }}
+              >
+                Back to sign in
+              </button>
+            </div>
+          ) : !resetToken ? (
             <form onSubmit={handleForgot}>
               <div className='form-group' style={{ marginBottom: '16px' }}>
                 <label className='form-label' htmlFor='forgot-email'>

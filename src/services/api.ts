@@ -280,6 +280,11 @@ export class ApiService {
     }
   }
 
+  /** Deployment-wide features (e.g. whether password-reset emails can be sent). */
+  async getCapabilities(): Promise<{ passwordResetEmail: boolean }> {
+    return this.request<{ passwordResetEmail: boolean }>('/api/auth/capabilities');
+  }
+
   async forgotPassword(email: string): Promise<{ message: string; devResetToken?: string }> {
     return this.request<{ message: string; devResetToken?: string }>('/api/auth/forgot-password', {
       method: 'POST',

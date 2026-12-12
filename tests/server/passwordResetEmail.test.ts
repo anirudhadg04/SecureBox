@@ -96,4 +96,40 @@ describe('Password reset email', () => {
     // Only this account's mail: a previous test's fire-and-forget email can still land in the outbox.
     expect(outbox.filter((m) => m.to === email)).toHaveLength(3);
   });
+
+  it('reports that password reset is available when mail can be sent', async () => {
+    const res = await fetch(`${baseUrl}/api/auth/capabilities`);
+    expect(res.status).toBe(200);
+    expect(await res.json()).toEqual({ passwordResetEmail: true });
+  });
+
+  describe('without SMTP configured', () => {
+    const saved: Record<string, string | undefined> = {};
+    beforeEach(() => {
+      setMailSenderForTesting(null);
+      for (const k of ['SMTP_HOST', 'SMTP_USER', 'SMTP_PASS', 'SECUREBOX_DEV_RESET_PREVIEW']) {
+        saved[k] = process.env[k];
+        delete process.env[k];
+      }
+    });
+    afterAll(() => {
+      for (const [k, v] of Object.entries(saved)) if (v !== undefined) process.env[k] = v;
+      setMailSenderForTesting(async (m) => {
+        outbox.push(m);
+      });
+    });
+
+    it('says reset is unavailable instead of pretending an email was sent', async () => {
+      expect(await (await fetch(`${baseUrl}/api/auth/capabilities`)).json()).toEqual({ passwordResetEmail: false });
+      const email = await register();
+      const known = await post('/api/auth/forgot-password', { email });
+      const unknown = await post('/api/auth/forgot-password', { email: 'nobody@test.example' });
+      // Same answer for an existing and a missing account: it depends only on server configuration.
+      expect(known.status).toBe(503);
+      expect(unknown.status).toBe(503);
+      expect(await known.json()).toEqual(await unknown.json());
+      await flush();
+      expect(outbox).toHaveLength(0);
+    });
+  });
 });

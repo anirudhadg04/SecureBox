@@ -348,10 +348,30 @@ authRouter.get('/me', async (req: AuthenticatedRequest, res: Response): Promise<
   });
 });
 
+/** Whether this deployment can deliver password-reset links (SMTP set up, or the dev preview). */
+export function passwordResetAvailable(): boolean {
+  return canSendMail() || isDevResetPreviewEnabled();
+}
+
+/**
+ * GET /api/auth/capabilities
+ * Deployment-wide features the sign-in screens depend on. Says nothing about any account.
+ */
+authRouter.get('/capabilities', (_req: AuthenticatedRequest, res: Response): void => {
+  res.json({ passwordResetEmail: passwordResetAvailable() });
+});
+
 /**
  * POST /api/auth/forgot-password
  */
 authRouter.post('/forgot-password', authLimiter, async (req: AuthenticatedRequest, res: Response): Promise<void> => {
+  // Without a way to deliver the link, say so instead of claiming an email was sent. This depends
+  // only on server configuration (checked before any lookup), so it reveals nothing about accounts.
+  if (!passwordResetAvailable()) {
+    res.status(503).json({ error: "Password reset by email isn't set up on this site yet. Contact the site administrator." });
+    return;
+  }
+
   const { email } = req.body;
   // Always return identical generic success message to prevent account enumeration
   const genericSuccess = 'If an account matches that email, a password reset link has been sent to it.';
