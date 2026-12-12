@@ -423,14 +423,14 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                 width: '42px',
                 height: '42px',
                 borderRadius: '50%',
-                background: 'linear-gradient(135deg, #8b6cff, #4f46e5)',
+                background: 'linear-gradient(135deg, rgb(var(--acc-rgb)), rgb(var(--acc-deep-rgb)))',
                 color: '#fff',
                 display: 'flex',
                 alignItems: 'center',
                 justifyContent: 'center',
                 fontSize: '1rem',
                 fontWeight: 700,
-                boxShadow: '0 0 18px -4px rgba(139, 108, 255, 0.8)',
+                boxShadow: '0 0 18px -4px rgba(var(--acc-rgb), 0.8)',
               }}
             >
               {user ? user.username.slice(0, 2).toUpperCase() : 'SB'}

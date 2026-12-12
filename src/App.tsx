@@ -15,6 +15,7 @@ import {
   Layers,
   Sparkles,
   ArrowRight,
+  Palette,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { EncryptPanel } from './ui/components/EncryptPanel';
@@ -28,6 +29,9 @@ import { Banner } from './ui/components/common/Banner';
 import { ToastViewport } from './ui/components/common/Toast';
 import { SessionPill } from './ui/components/common/SessionPill';
 import { PipelineCard } from './ui/components/common/PipelineCard';
+import { AppearanceModal } from './ui/components/AppearanceModal';
+import { applyAppearance, loadAppearance, sanitizeAppearance, saveAppearance } from './ui/appearance';
+import type { Appearance } from './ui/appearance';
 
 export type NavigationSection =
   | 'encrypt'
@@ -43,6 +47,9 @@ const AppContent: React.FC = () => {
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('register');
   // Token from an emailed password-reset link (/#reset-token=...). Read once, then scrubbed from the URL.
   const [resetLinkToken, setResetLinkToken] = useState<string>('');
+  // UI theme / accent / glass intensity: allowlisted values, applied as data-* tokens only.
+  const [appearance, setAppearance] = useState<Appearance>(loadAppearance);
+  const [showAppearance, setShowAppearance] = useState<boolean>(false);
 
   useEffect(() => {
     const match = window.location.hash.match(/^#reset-token=([^&]+)/);
@@ -530,6 +537,16 @@ const AppContent: React.FC = () => {
             </div>
 
             <div className="topbar-actions">
+              <button
+                type="button"
+                className="ks-icon-btn topbar-icon-btn"
+                onClick={() => setShowAppearance(true)}
+                title="UI options"
+                aria-label="UI options"
+                aria-haspopup="dialog"
+              >
+                <Palette size={18} aria-hidden="true" />
+              </button>
               <SessionPill signedIn={Boolean(user)} />
             </div>
           </div>
@@ -755,6 +772,19 @@ const AppContent: React.FC = () => {
           </footer>
         </main>
       </div>
+
+      {showAppearance && (
+        <AppearanceModal
+          current={appearance}
+          onApply={(value) => {
+            const clean = sanitizeAppearance(value);
+            saveAppearance(clean);
+            applyAppearance(clean);
+            setAppearance(clean);
+          }}
+          onClose={() => setShowAppearance(false)}
+        />
+      )}
 
       <RecoveryKitModal />
       <ToastViewport />
