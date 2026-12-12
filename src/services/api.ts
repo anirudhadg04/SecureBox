@@ -386,12 +386,14 @@ export class ApiService {
   async downloadDocumentBlob(docId: string, onProgress?: (receivedBytes: number, totalBytes: number) => void): Promise<Blob> {
     const id = encodeURIComponent(docId);
     const { size, chunkCount } = await this.request<{ size: number; chunkSize: number; chunkCount: number }>(`/api/documents/${id}/manifest`);
-    const parts: Blob[] = [];
+    // Raw bytes, not the response Blobs: a Blob from another realm (e.g. Node's fetch under a test
+    // DOM) is not recognised by this realm's Blob constructor and would be stringified.
+    const parts: ArrayBuffer[] = [];
     let received = 0;
     for (let seq = 0; seq < chunkCount; seq++) {
-      const part = await withRetry(() => this.request<Blob>(`/api/documents/${id}/chunks/${seq}`));
+      const part = await withRetry(async () => (await this.request<Blob>(`/api/documents/${id}/chunks/${seq}`)).arrayBuffer());
       parts.push(part);
-      received += part.size;
+      received += part.byteLength;
       onProgress?.(received, size);
     }
     if (received !== size) throw new ApiError('Download was incomplete. Please try again.', 0);
