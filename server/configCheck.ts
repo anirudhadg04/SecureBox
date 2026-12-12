@@ -9,11 +9,11 @@ export function findConfigProblems(env: NodeJS.ProcessEnv = process.env): string
   if (env.NODE_ENV !== 'production') return [];
   const problems: string[] = [];
 
-  const baseUrl = env.APP_BASE_URL || env.CLIENT_ORIGIN;
+  const baseUrl = env.APP_BASE_URL || env.CLIENT_ORIGIN || (env.VERCEL && env.VERCEL_PROJECT_PRODUCTION_URL ? `https://${env.VERCEL_PROJECT_PRODUCTION_URL}` : '');
   if (!baseUrl) {
-    problems.push('APP_BASE_URL is not set: password-reset emails will link to http://localhost:3000. Set it to the public URL, e.g. https://securebox.example.com.');
+    problems.push('APP_BASE_URL is not set: confirmation and password-reset emails will link to http://localhost:3000. Set it to the public URL, e.g. https://securebox.example.com.');
   } else if (/^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i.test(baseUrl)) {
-    problems.push(`APP_BASE_URL is ${baseUrl}: password-reset emails will link to this machine, not the public site.`);
+    problems.push(`APP_BASE_URL is ${baseUrl}: confirmation and password-reset emails will link to this machine, not the public site.`);
   }
 
   if (!(env.SMTP_HOST && env.SMTP_USER && env.SMTP_PASS)) {

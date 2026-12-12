@@ -65,8 +65,14 @@ export async function sendMail(message: MailMessage): Promise<void> {
 }
 
 /** Public origin used to build links in emails (no trailing slash). */
-export function getAppBaseUrl(): string {
-  const base = process.env.APP_BASE_URL || process.env.CLIENT_ORIGIN || 'http://localhost:3000';
+/**
+ * The public address put into emailed links. APP_BASE_URL wins; on Vercel the production domain
+ * (a system variable Vercel sets itself) is the fallback. Never derived from the request's Host
+ * header, which a client controls and could point links at a site of its choosing.
+ */
+export function getAppBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
+  const vercelDomain = env.VERCEL ? env.VERCEL_PROJECT_PRODUCTION_URL : undefined;
+  const base = env.APP_BASE_URL || env.CLIENT_ORIGIN || (vercelDomain ? `https://${vercelDomain}` : 'http://localhost:3000');
   return base.replace(/\/+$/, '');
 }
 
