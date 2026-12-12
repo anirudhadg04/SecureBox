@@ -14,6 +14,11 @@ data/
 *.key
 *.pem
 
+# Files downloaded from the running app (recovery codes, decrypted/encrypted documents)
+securebox-recovery-code*
+securebox-*.txt
+*.sbox.zip
+
 # Dependencies
 node_modules/
 
