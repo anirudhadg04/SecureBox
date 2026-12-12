@@ -30,6 +30,13 @@ for (const name of fs.readdirSync(os.tmpdir())) {
 
 const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'securebox-test-'));
 process.env.DATABASE_PATH = path.join(dir, 'securebox.db');
+// DATABASE_URL wins over DATABASE_PATH, and the server loads .env (dotenv never overrides a
+// variable that is already set). Pin it to the throwaway file so a Turso URL in .env can never
+// send test data to a real database.
+process.env.DATABASE_URL = `file:${process.env.DATABASE_PATH}`;
+delete process.env.TURSO_DATABASE_URL;
+delete process.env.DATABASE_AUTH_TOKEN;
+delete process.env.TURSO_AUTH_TOKEN;
 process.env.VAULT_STORAGE_DIR = path.join(dir, 'vault_storage');
 // The suite was written against a 100 MB per-account quota (e.g. a 60 MiB upload must fit);
 // the 25 MB production default is covered by its own test.
