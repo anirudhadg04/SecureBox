@@ -29,6 +29,7 @@ import { EmailConfirmationBanner, EmailConfirmationGate } from './ui/components/
 import { ToastViewport } from './ui/components/common/Toast';
 import { SessionPill } from './ui/components/common/SessionPill';
 import { PipelineCard } from './ui/components/common/PipelineCard';
+import { useClock } from './ui/hooks/useClock';
 
 export type NavigationSection =
   | 'encrypt'
@@ -37,6 +38,13 @@ export type NavigationSection =
   | 'shared-with-me'
   | 'shared-by-me'
   | 'libraries-coming-soon';
+
+/** Time-of-day greeting. Owns the clock so only this text re-renders as the hour changes. */
+const Greeting: React.FC<{ name?: string }> = ({ name }) => {
+  const h = useClock().getHours();
+  const text = h < 5 ? 'Good night' : h < 12 ? 'Good morning' : h < 18 ? 'Good afternoon' : 'Good evening';
+  return <>{name ? `${text}, ${name}` : text}</>;
+};
 
 const AppContent: React.FC = () => {
   const [activeSection, setActiveSection] = useState<NavigationSection>('encrypt');
@@ -288,14 +296,6 @@ const AppContent: React.FC = () => {
 
   const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform);
 
-  const greeting = React.useMemo(() => {
-    const h = new Date().getHours();
-    if (h < 5) return 'Good night';
-    if (h < 12) return 'Good morning';
-    if (h < 18) return 'Good afternoon';
-    return 'Good evening';
-  }, []);
-
   const renderSplash = (title: string, subtitle: string) => (
     <div className="app-viewport">
       <div className="glass-window" style={{ alignItems: 'center', justifyContent: 'center' }}>
@@ -539,16 +539,17 @@ const AppContent: React.FC = () => {
           {showHero && (
             <header className="hero-row">
               <div>
+                <span className="hero-eyebrow">
+                  {activeSection === 'encrypt' ? 'Encrypt · on this device' : 'Decrypt · on this device'}
+                </span>
                 <h1 className="hero-title">
-                  {greeting}
-                  {user ? `, ${user.username}` : ''}
+                  <Greeting name={user?.username} />
                 </h1>
                 <p className="hero-sub">
                   {activeSection === 'encrypt'
                     ? 'Files are encrypted in this browser before anything is saved or shared.'
                     : 'Open a .sbox file with its key. Decryption happens entirely on this device.'}
                 </p>
-              </div>
               <ul className="hero-badges" aria-label="Protection status">
                 <li className="hero-badge is-ok">
                   <Check size={14} strokeWidth={3} aria-hidden="true" />
@@ -563,6 +564,8 @@ const AppContent: React.FC = () => {
                   {user ? `${sharedWithMeList.length} received · ${sharedByMeList.length} sent` : 'Guest mode'}
                 </li>
               </ul>
+              </div>
+              <div className="hero-moon" aria-hidden="true" />
             </header>
           )}
 

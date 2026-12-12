@@ -1,13 +1,10 @@
-import React, { useEffect, useState } from 'react';
+import React from 'react';
+import { useClock } from '../../hooks/useClock';
 
 /** Top-bar glass pill: live clock, date and a secure-session indicator. */
 export const SessionPill: React.FC<{ signedIn: boolean }> = ({ signedIn }) => {
-  const [now, setNow] = useState(() => new Date());
-
-  useEffect(() => {
-    const id = window.setInterval(() => setNow(new Date()), 15_000);
-    return () => window.clearInterval(id);
-  }, []);
+  // Ticks on every minute boundary and re-syncs when the tab becomes visible again.
+  const now = useClock();
 
   const time = now.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
   const date = now.toLocaleDateString([], { weekday: 'short', month: 'short', day: 'numeric' });

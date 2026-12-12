@@ -1,8 +1,8 @@
 /**
  * Stage 4: WCAG 2.1 AA colour contrast (1.4.3 text >= 4.5:1, 1.4.11 focus indicator >= 3:1),
  * computed from the real design tokens in src/index.css. The theme is dark with light text, so
- * semi-transparent backgrounds are composited over the lightest page tone (the violet glow of
- * the ambient sky), which is the worst case.
+ * semi-transparent backgrounds are composited over the lightest page tone (the sage haze of
+ * the night sky), which is the worst case.
  */
 import { describe, expect, it } from 'vitest';
 import fs from 'fs';
@@ -43,9 +43,9 @@ const ratio = (a: RGB, b: RGB) => {
   return (hi + 0.05) / (lo + 0.05);
 };
 
-// Lightest page tone (the ambient sky under its violet glow, .app-viewport::before) is the
+// Lightest page tone (the night sky under its sage haze, .app-viewport::before) is the
 // worst-case backdrop for light text on translucent glass surfaces.
-const PAGE: RGB = [0x2a, 0x24, 0x58];
+const PAGE: RGB = [0x1f, 0x2c, 0x2a];
 const WHITE: RGB = [255, 255, 255];
 const bg = (name: string) => parseColor(token(name), PAGE);
 
