@@ -107,7 +107,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ initialMode = 'login', ini
   return (
     <div
       ref={dialogRef}
-      className='auth-card panel-card'
+      className='auth-card modal-card panel-card'
       style={{ position: 'relative' }}
       role={onClose ? 'dialog' : undefined}
       aria-modal={onClose ? true : undefined}
