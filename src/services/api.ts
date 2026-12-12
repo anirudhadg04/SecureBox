@@ -169,22 +169,37 @@ export class ApiService {
     }
 
     const signal = options.signal || this.abortController.signal;
+    // Reads are safe to repeat: one retry hides a transient gateway/database blip on a cold start.
+    const isRead = ['GET', 'HEAD'].includes((options.method || 'GET').toUpperCase());
+    const maxAttempts = isRead ? 2 : 1;
 
-    let response: globalThis.Response;
-    try {
-      response = await fetch(endpoint, {
-        credentials: options.credentials || 'include',
-        ...options,
-        headers,
-        signal,
-      });
-    } catch (err: unknown) {
-      // Match on name/signal rather than `instanceof Error`: a DOMException from another realm
-      // (iframe, polyfill, test DOM) is not an instance of this realm's Error.
-      if ((err as { name?: unknown } | null)?.name === 'AbortError' || signal.aborted) {
-        throw new Error('Request cancelled');
+    let response!: globalThis.Response;
+    for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+      try {
+        response = await fetch(endpoint, {
+          credentials: options.credentials || 'include',
+          ...options,
+          headers,
+          signal,
+        });
+      } catch (err: unknown) {
+        // Match on name/signal rather than `instanceof Error`: a DOMException from another realm
+        // (iframe, polyfill, test DOM) is not an instance of this realm's Error.
+        if ((err as { name?: unknown } | null)?.name === 'AbortError' || signal.aborted) {
+          throw new Error('Request cancelled');
+        }
+        if (attempt < maxAttempts) {
+          await new Promise((r) => setTimeout(r, 400));
+          continue;
+        }
+        throw err;
       }
-      throw err;
+      if (attempt < maxAttempts && [500, 502, 503, 504].includes(response.status)) {
+        await new Promise((r) => setTimeout(r, 400));
+        if (signal.aborted) throw new Error('Request cancelled');
+        continue;
+      }
+      break;
     }
 
     if (

@@ -1,4 +1,5 @@
 import { createClient, type Client, type InValue, type ResultSet, type Transaction } from '@libsql/client';
+import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
 
@@ -85,6 +86,52 @@ function makeStatement(exec: Executor, sql: string): Statement {
   };
 }
 
+/** Network/transport failure codes (Node, undici, libSQL Hrana) that say nothing about the SQL. */
+const TRANSIENT_CODES = new Set([
+  'ECONNRESET', 'ECONNREFUSED', 'ECONNABORTED', 'ETIMEDOUT', 'EPIPE', 'ENOTFOUND', 'EAI_AGAIN', 'ENETUNREACH',
+  'UND_ERR_SOCKET', 'UND_ERR_CLOSED', 'UND_ERR_CONNECT_TIMEOUT', 'UND_ERR_HEADERS_TIMEOUT', 'UND_ERR_BODY_TIMEOUT',
+  'HRANA_CLOSED_ERROR', 'HRANA_WEBSOCKET_ERROR',
+]);
+const TRANSIENT_HTTP_STATUS = new Set([408, 425, 429, 500, 502, 503, 504]);
+const TRANSIENT_MESSAGE = /fetch failed|socket hang up|other side closed|stream (?:not found|expired|is closed)|stored sql reference is invalid|baton/i;
+
+/**
+ * True when a remote (Turso) call failed for a transport reason (stale keep-alive socket after a
+ * serverless freeze, an edge 5xx, an expired Hrana stream) rather than because of the SQL itself.
+ * Constraint violations and other SQLite errors are never transient.
+ */
+export function isTransientDbError(err: unknown): boolean {
+  let e = err as { code?: unknown; status?: unknown; message?: unknown; cause?: unknown } | null | undefined;
+  for (let depth = 0; e && typeof e === 'object' && depth < 5; depth++) {
+    if (typeof e.code === 'string' && /^SQLITE_(?!UNKNOWN)/.test(e.code)) return false;
+    if (typeof e.code === 'string' && TRANSIENT_CODES.has(e.code)) return true;
+    if (typeof e.status === 'number' && TRANSIENT_HTTP_STATUS.has(e.status)) return true;
+    if (typeof e.message === 'string' && TRANSIENT_MESSAGE.test(e.message)) return true;
+    e = e.cause as typeof e;
+  }
+  return false;
+}
+
+const RETRY_DELAYS_MS = [120, 400, 1000];
+const sleep = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
+
+/**
+ * Runs a remote operation, retrying transport failures with backoff. Safe for every statement this
+ * app issues outside a transaction: they are reads or idempotent writes (fixed-id UPDATE/DELETE,
+ * INSERT with a fresh random id that fails as a duplicate instead of writing twice); the one counter
+ * (rate_limits) may at worst count a request twice.
+ */
+async function withRetry<T>(op: () => Promise<T>): Promise<T> {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await op();
+    } catch (err) {
+      if (attempt >= RETRY_DELAYS_MS.length || !isTransientDbError(err)) throw err;
+      await sleep(RETRY_DELAYS_MS[attempt] + Math.floor(Math.random() * 80));
+    }
+  }
+}
+
 /**
  * Serialises a local database while a transaction is open: the client's only connection belongs
  * to the transaction until it settles, so other statements wait here instead of failing.
@@ -107,18 +154,40 @@ class Gate {
   }
 }
 
-class LibsqlDb implements Db {
+/** Exported for tests; use createDatabase / getDatabase. */
+export class LibsqlDb implements Db {
   private readonly gate = new Gate();
   readonly isLocal: boolean;
 
-  constructor(private readonly client: Client, isLocal: boolean, private readonly ready: Promise<void> = Promise.resolve()) {
+  private readyPromise: Promise<void> | null = null;
+
+  constructor(private readonly client: Client, isLocal: boolean, private readonly setup?: () => Promise<void>) {
     this.isLocal = isLocal;
   }
 
+  /**
+   * Opens/migrates the database once. A failed attempt is NOT cached: the next statement tries
+   * again, so one network blip during a serverless cold start cannot leave the instance answering
+   * every request with a 500 until it is recycled.
+   */
+  ready(): Promise<void> {
+    if (!this.setup) return Promise.resolve();
+    if (!this.readyPromise) {
+      this.readyPromise = this.setup().catch((err) => {
+        this.readyPromise = null;
+        throw err;
+      });
+    }
+    return this.readyPromise;
+  }
+
   private exec_: Executor = async (sql, args) => {
-    await this.ready;
-    if (this.isLocal) await this.gate.wait();
-    return this.client.execute({ sql, args });
+    await this.ready();
+    if (this.isLocal) {
+      await this.gate.wait();
+      return this.client.execute({ sql, args });
+    }
+    return withRetry(() => this.client.execute({ sql, args }));
   };
 
   prepare(sql: string): Statement {
@@ -126,14 +195,31 @@ class LibsqlDb implements Db {
   }
 
   async exec(sql: string): Promise<void> {
-    await this.ready;
-    if (this.isLocal) await this.gate.wait();
-    await this.client.executeMultiple(sql);
+    await this.ready();
+    if (this.isLocal) {
+      await this.gate.wait();
+      await this.client.executeMultiple(sql);
+      return;
+    }
+    // Callers only pass idempotent DDL / migrations here (CREATE ... IF NOT EXISTS, guarded ALTERs).
+    await withRetry(() => this.client.executeMultiple(sql));
   }
 
   async transaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
-    await this.ready;
-    return this.isLocal ? this.localTransaction(fn) : this.remoteTransaction(fn);
+    await this.ready();
+    if (this.isLocal) return this.localTransaction(fn);
+    // A transaction that failed for a transport reason before COMMIT was sent was rolled back by the
+    // server (its stream is gone), so running it again from the start is safe. Once COMMIT is in
+    // flight the outcome is unknown and the error is passed on unchanged.
+    for (let attempt = 0; ; attempt++) {
+      const state = { committing: false };
+      try {
+        return await this.remoteTransaction(fn, state);
+      } catch (err) {
+        if (state.committing || attempt >= RETRY_DELAYS_MS.length - 1 || !isTransientDbError(err)) throw err;
+        await sleep(RETRY_DELAYS_MS[attempt] + Math.floor(Math.random() * 80));
+      }
+    }
   }
 
   /**
@@ -150,10 +236,11 @@ class LibsqlDb implements Db {
   }
 
   /** Interactive transaction: a libSQL stream (Turso) or the borrowed local connection. */
-  private async remoteTransaction<T>(fn: (tx: Db) => Promise<T>): Promise<T> {
+  private async remoteTransaction<T>(fn: (tx: Db) => Promise<T>, state = { committing: false }): Promise<T> {
     const tx: Transaction = await this.client.transaction('write');
     try {
       const result = await fn(new TxDb((sql, args) => tx.execute({ sql, args }), false));
+      state.committing = true;
       await tx.commit();
       return result;
     } catch (err) {
@@ -225,12 +312,12 @@ export function createDatabase(config: DatabaseConfig | string, opts: { init?: b
       if (cfg.url !== ':memory:') await client.execute('PRAGMA journal_mode = WAL');
       await client.execute('PRAGMA foreign_keys = ON');
     }
-    if (opts.init !== false) await initSchema(new LibsqlDb(client, local));
+    if (opts.init !== false) await ensureSchema(new LibsqlDb(client, local));
   };
-  const ready = setup();
-  // Surfaced on first use; avoid an unhandled rejection in the meantime.
-  ready.catch(() => {});
-  return new LibsqlDb(client, local, ready);
+  const db = new LibsqlDb(client, local, setup);
+  // Start opening now; a failure is surfaced (and retried) on first use, not as an unhandled rejection.
+  db.ready().catch(() => {});
+  return db;
 }
 
 let dbInstance: (Db & { close(): void }) | null = null;
@@ -246,6 +333,32 @@ export function closeDatabase(): void {
     dbInstance.close();
     dbInstance = null;
   }
+}
+
+/**
+ * Brings the schema up to date, skipping the work when this exact schema code already ran against
+ * the database. A full initSchema is ~25 sequential round trips; on a serverless cold start against
+ * a remote database that is seconds of latency and many chances for a network blip, so a matching
+ * fingerprint (a hash of the migration code itself, so it changes whenever the schema code does)
+ * reduces it to one query. Every step of initSchema is idempotent, so re-running it is always safe.
+ */
+export async function ensureSchema(db: Db): Promise<void> {
+  const fingerprint = crypto
+    .createHash('sha256')
+    .update(initSchema.toString())
+    .update(migrateAddColumn.toString())
+    .digest('hex');
+  try {
+    const row = (await db.prepare(`SELECT value FROM schema_meta WHERE key = 'fingerprint'`).get()) as { value: string } | undefined;
+    if (row?.value === fingerprint) return;
+  } catch {
+    // No schema_meta table yet (first run on this database): fall through to a full migration.
+  }
+  await initSchema(db);
+  await db.exec(`CREATE TABLE IF NOT EXISTS schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)`);
+  await db
+    .prepare(`INSERT INTO schema_meta (key, value) VALUES ('fingerprint', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`)
+    .run(fingerprint);
 }
 
 export async function initSchema(db: Db): Promise<void> {
