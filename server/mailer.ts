@@ -64,15 +64,26 @@ export async function sendMail(message: MailMessage): Promise<void> {
   await getTransporter().sendMail({ from, ...message });
 }
 
-/** Public origin used to build links in emails (no trailing slash). */
+/** Public address of the Vercel deployment, used when Vercel gives no usable address. */
+export const VERCEL_PUBLIC_URL = 'https://securebox-one.vercel.app';
+
+const LOCAL_URL = /^https?:\/\/(localhost|127\.0\.0\.1|\[::1\])(:|\/|$)/i;
+
 /**
- * The public address put into emailed links. APP_BASE_URL wins; on Vercel the production domain
- * (a system variable Vercel sets itself) is the fallback. Never derived from the request's Host
- * header, which a client controls and could point links at a site of its choosing.
+ * The public address put into emailed links (no trailing slash). APP_BASE_URL wins, then
+ * CLIENT_ORIGIN (Docker sets http://localhost:8081). On Vercel a localhost value is ignored, since
+ * such a link could never be opened by the recipient, and the public Vercel address is used.
+ * Never derived from the request's Host header, which a client controls and could point links
+ * at a site of its choosing.
  */
 export function getAppBaseUrl(env: NodeJS.ProcessEnv = process.env): string {
-  const vercelDomain = env.VERCEL ? env.VERCEL_PROJECT_PRODUCTION_URL : undefined;
-  const base = env.APP_BASE_URL || env.CLIENT_ORIGIN || (vercelDomain ? `https://${vercelDomain}` : 'http://localhost:3000');
+  const configured = [env.APP_BASE_URL, env.CLIENT_ORIGIN].filter((v): v is string => !!v);
+  let base: string;
+  if (env.VERCEL) {
+    base = configured.find((v) => !LOCAL_URL.test(v)) || VERCEL_PUBLIC_URL;
+  } else {
+    base = configured[0] || 'http://localhost:3000';
+  }
   return base.replace(/\/+$/, '');
 }
 
