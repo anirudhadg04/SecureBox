@@ -48,6 +48,8 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   const [sharedWithMe, setSharedWithMe] = useState<SharedDocumentItem[]>([]);
   const [sharedByMe, setSharedByMe] = useState<SharedByMeDocumentItem[]>([]);
   const [usageBytes, setUsageBytes] = useState<number>(0);
+  /** Part of usageBytes taken by files other people are actively sharing with this user. */
+  const [receivedBytes, setReceivedBytes] = useState<number>(0);
   const [quotaBytes, setQuotaBytes] = useState<number>(25 * 1024 * 1024);
 
   const [loading, setLoading] = useState<boolean>(true);
@@ -101,6 +103,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       setDocuments(docsRes.documents);
       setDeletedDocs(deletedRes.documents);
       setUsageBytes(docsRes.usageBytes);
+      setReceivedBytes(docsRes.receivedBytes ?? 0);
       setQuotaBytes(docsRes.quotaBytes);
       setSharedWithMe(sharedWithRes.shares);
       setSharedByMe(sharedByRes.shares);
@@ -286,6 +289,28 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       window.dispatchEvent(new CustomEvent('securebox:shares-updated'));
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to revoke document share.');
+    } finally {
+      setRevokingShareId(null);
+    }
+  };
+
+  /** The recipient ends a share: the file leaves "Shared with me" and stops using their storage. */
+  const handleRemoveIncomingShare = async (share: SharedDocumentItem) => {
+    if (
+      !window.confirm(
+        `Remove "${share.document_name}" from Shared with me? You will lose access to it and its ${formatFileSize(share.ciphertext_size)} will be freed from your storage.`
+      )
+    ) {
+      return;
+    }
+    setRevokingShareId(share.share_id);
+    setError(null);
+    try {
+      await api.revokeShare(share.share_id);
+      await loadData();
+      window.dispatchEvent(new CustomEvent('securebox:shares-updated'));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to remove shared document.');
     } finally {
       setRevokingShareId(null);
     }
@@ -479,6 +504,9 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
             <div>
               <div className="stat-card-num" style={{ fontSize: '1.75rem' }}>{formatFileSize(usageBytes)}</div>
               <div className="stat-card-sub">of {formatFileSize(quotaBytes)} quota</div>
+              {receivedBytes > 0 && (
+                <div className="stat-card-sub">incl. {formatFileSize(receivedBytes)} shared with you</div>
+              )}
             </div>
             <div style={{ textAlign: 'right' }}>
               <div style={{ fontSize: '0.8125rem', fontWeight: 700, color: percentUsed > 80 ? 'var(--state-error-text)' : 'var(--sb-text)' }}>
@@ -772,6 +800,16 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                               title="Download encrypted .sbox file"
                             >
                               <Download size={14} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
+                              onClick={() => handleRemoveIncomingShare(item)}
+                              disabled={revokingShareId === item.share_id}
+                              title="Remove from Shared with me and free the storage it uses"
+                              aria-label={`Remove ${item.document_name} from Shared with me`}
+                            >
+                              <Trash2 size={14} aria-hidden="true" />
                             </button>
                           </div>
                         </td>

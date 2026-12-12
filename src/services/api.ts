@@ -304,7 +304,7 @@ export class ApiService {
   }
 
   // Document Vault endpoints
-  async listDocuments(): Promise<{ documents: VaultDocument[]; usageBytes: number; quotaBytes: number; hiddenBytes?: number }> {
+  async listDocuments(): Promise<{ documents: VaultDocument[]; usageBytes: number; quotaBytes: number; hiddenBytes?: number; receivedBytes?: number }> {
     return this.request('/api/documents');
   }
 

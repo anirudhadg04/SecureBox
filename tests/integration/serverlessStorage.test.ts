@@ -267,6 +267,203 @@ describe('sending files: share expiry and server-side cleanup', () => {
   });
 });
 
+describe('revoke and vault refresh free storage at once', () => {
+  const revoke = (s: Session, shareId: string) =>
+    fetch(`${baseUrl}/api/sharing/revoke`, { method: 'POST', headers: json(s), body: JSON.stringify({ shareId }) });
+  const vault = async (s: Session) => (await fetch(`${baseUrl}/api/documents`, { headers: s.headers })).json();
+  const docRow = (id: string) => getDatabase().prepare(`SELECT id FROM documents WHERE id = ?`).get(id);
+  const chunkCountFor = async (id: string) =>
+    ((await getDatabase().prepare(`SELECT COUNT(*) AS n FROM document_chunks WHERE document_id = ?`).get(id)) as { n: number }).n;
+
+  it('revoking the last share of a sent-only file deletes it, its chunks and its share rows', async () => {
+    const alice = await signUp('ralice');
+    const bob = await signUp('rbob', { keypair: true });
+    const data = sbox(2 * CHUNK_SIZE + 10);
+    const id = await uploadFile(alice, data, { purpose: 'share' });
+    const { shareId } = await share(alice, bob, id);
+    expect((await vault(alice)).usageBytes).toBe(data.length);
+
+    const res = await revoke(alice, shareId!);
+    expect(res.status).toBe(200);
+    expect((await res.json()).filesRemoved).toBe(1);
+
+    expect(await docRow(id)).toBeUndefined();
+    expect(await chunkCountFor(id)).toBe(0);
+    expect(await getDatabase().prepare(`SELECT id FROM document_shares WHERE document_id = ?`).get(id)).toBeUndefined();
+    expect((await vault(alice)).usageBytes).toBe(0);
+    expect((await fetch(`${baseUrl}/api/documents/${id}/manifest`, { headers: bob.headers })).status).toBe(404);
+  }, 60_000);
+
+  it('a sent-only file shared with two people survives until the last share is revoked', async () => {
+    const alice = await signUp('malice');
+    const bob = await signUp('mbob', { keypair: true });
+    const carol = await signUp('mcarol', { keypair: true });
+    const id = await uploadFile(alice, sbox(3000), { purpose: 'share' });
+    const toBob = await share(alice, bob, id);
+    const toCarol = await share(alice, carol, id);
+
+    expect((await (await revoke(alice, toBob.shareId!)).json()).filesRemoved).toBe(0);
+    expect(await docRow(id)).toBeDefined();
+    expect((await download(carol, id)).length).toBe(3000);
+
+    expect((await (await revoke(alice, toCarol.shareId!)).json()).filesRemoved).toBe(1);
+    expect(await docRow(id)).toBeUndefined();
+  }, 60_000);
+
+  it('refreshing the vault removes sent-only files whose shares expired, without waiting for maintenance', async () => {
+    const alice = await signUp('xalice');
+    const bob = await signUp('xbob', { keypair: true });
+    const data = sbox(2500);
+    const id = await uploadFile(alice, data, { purpose: 'share' });
+    await share(alice, bob, id);
+    await getDatabase().prepare(`UPDATE document_shares SET expires_at = ? WHERE document_id = ?`).run(Date.now() - 60_000, id);
+
+    expect((await vault(alice)).usageBytes).toBe(0);
+    expect(await docRow(id)).toBeUndefined();
+    expect(await chunkCountFor(id)).toBe(0);
+  }, 60_000);
+
+  it('vault files, Recently deleted files and just-uploaded sent files are not touched', async () => {
+    const alice = await signUp('salice2');
+    const bob = await signUp('sbob2', { keypair: true });
+    const vaultId = await uploadFile(alice, sbox(2000));
+    const deletedId = await uploadFile(alice, sbox(2000));
+    const pendingSendId = await uploadFile(alice, sbox(2000), { purpose: 'share' });
+
+    // A vault file that was shared and then revoked stays in the vault.
+    const { shareId } = await share(alice, bob, vaultId);
+    expect((await (await revoke(alice, shareId!)).json()).filesRemoved).toBe(0);
+
+    // Recently deleted keeps its 7-day restore window.
+    expect((await fetch(`${baseUrl}/api/documents/${deletedId}`, { method: 'DELETE', headers: alice.headers })).status).toBe(200);
+
+    const list = await vault(alice);
+    expect(list.documents.map((d: any) => d.id)).toEqual([vaultId]);
+    expect(await docRow(deletedId)).toBeDefined();
+    expect(await docRow(pendingSendId)).toBeDefined(); // not shared yet: grace period applies
+    const deleted = await (await fetch(`${baseUrl}/api/documents/deleted`, { headers: alice.headers })).json();
+    expect(deleted.documents.map((d: any) => d.id)).toEqual([deletedId]);
+  }, 60_000);
+
+  it("refresh sweeps only files the caller sent or was sent: the recipient's refresh clears it, a stranger's does not", async () => {
+    const alice = await signUp('oalice');
+    const bob = await signUp('obob', { keypair: true });
+    const carol = await signUp('ocarol');
+    const id = await uploadFile(alice, sbox(1200), { purpose: 'share' });
+    await share(alice, bob, id);
+    await getDatabase().prepare(`UPDATE document_shares SET expires_at = ? WHERE document_id = ?`).run(Date.now() - 60_000, id);
+
+    await vault(carol);
+    expect(await docRow(id)).toBeDefined();
+    await vault(bob);
+    expect(await docRow(id)).toBeUndefined();
+    expect((await vault(alice)).usageBytes).toBe(0);
+  }, 60_000);
+});
+
+describe("a received file uses the recipient's storage while the share is active", () => {
+  const revoke = (s: Session, shareId: string) =>
+    fetch(`${baseUrl}/api/sharing/revoke`, { method: 'POST', headers: json(s), body: JSON.stringify({ shareId }) });
+  const vault = async (s: Session) => (await fetch(`${baseUrl}/api/documents`, { headers: s.headers })).json();
+  const docRow = (id: string) => getDatabase().prepare(`SELECT id FROM documents WHERE id = ?`).get(id);
+  const shareRaw = (sender: Session, recipient: Session, documentId: string) =>
+    fetch(`${baseUrl}/api/sharing/share`, {
+      method: 'POST',
+      headers: json(sender),
+      body: JSON.stringify({ documentId, recipientUsername: recipient.username, wrappedKeyRecipient: 'd3JhcHBlZA', ephemeralPublicKeyJwk: { kty: 'EC' }, recipientKeyVersion: 1 }),
+    });
+
+  it('both sides consume the storage until the sender revokes; then both get it back', async () => {
+    const alice = await signUp('calice');
+    const bob = await signUp('cbob', { keypair: true });
+    const data = sbox(4000);
+    const id = await uploadFile(alice, data, { purpose: 'share' });
+    const { shareId } = await share(alice, bob, id);
+
+    expect((await vault(alice)).usageBytes).toBe(data.length);
+    const bobBefore = await vault(bob);
+    expect(bobBefore.usageBytes).toBe(data.length);
+    expect(bobBefore.receivedBytes).toBe(data.length);
+
+    expect((await revoke(alice, shareId!)).status).toBe(200);
+    expect((await vault(alice)).usageBytes).toBe(0);
+    const bobAfter = await vault(bob);
+    expect(bobAfter.usageBytes).toBe(0);
+    expect(bobAfter.receivedBytes).toBe(0);
+    expect(await docRow(id)).toBeUndefined();
+  }, 60_000);
+
+  it('the recipient can remove an incoming share, which frees storage on both sides', async () => {
+    const alice = await signUp('dalice');
+    const bob = await signUp('dbob', { keypair: true });
+    const id = await uploadFile(alice, sbox(3000), { purpose: 'share' });
+    const { shareId } = await share(alice, bob, id);
+
+    const res = await revoke(bob, shareId!);
+    expect(res.status).toBe(200);
+    expect((await res.json()).filesRemoved).toBe(1);
+    expect(await docRow(id)).toBeUndefined();
+    expect((await vault(bob)).usageBytes).toBe(0);
+    expect((await vault(alice)).usageBytes).toBe(0);
+    expect((await (await fetch(`${baseUrl}/api/sharing/shared-with-me`, { headers: bob.headers })).json()).shares).toHaveLength(0);
+  }, 60_000);
+
+  it('a recipient removing a shared vault file frees only their own storage; the sender keeps the file', async () => {
+    const alice = await signUp('ealice');
+    const bob = await signUp('ebob', { keypair: true });
+    const data = sbox(2000);
+    const id = await uploadFile(alice, data);
+    const { shareId } = await share(alice, bob, id);
+    expect((await vault(bob)).usageBytes).toBe(data.length);
+
+    expect((await (await revoke(bob, shareId!)).json()).filesRemoved).toBe(0);
+    expect((await vault(bob)).usageBytes).toBe(0);
+    const aliceVault = await vault(alice);
+    expect(aliceVault.usageBytes).toBe(data.length);
+    expect(aliceVault.documents.map((d: any) => d.id)).toEqual([id]);
+  }, 60_000);
+
+  it('someone who is neither sender nor recipient cannot end a share', async () => {
+    const alice = await signUp('falice');
+    const bob = await signUp('fbob', { keypair: true });
+    const mallory = await signUp('fmallory');
+    const id = await uploadFile(alice, sbox(1000), { purpose: 'share' });
+    const { shareId } = await share(alice, bob, id);
+    expect((await revoke(mallory, shareId!)).status).toBe(404);
+    expect(await docRow(id)).toBeDefined();
+    expect((await vault(bob)).receivedBytes).toBe(1000);
+  }, 60_000);
+
+  it("a share that does not fit the recipient's free storage is refused; re-sharing the same file counts once", async () => {
+    const alice = await signUp('galice');
+    const bob = await signUp('gbob', { keypair: true });
+    const small = await uploadFile(alice, sbox(3000), { purpose: 'share' });
+    const big = await uploadFile(alice, sbox(6000), { purpose: 'share' });
+    await getDatabase().prepare(`UPDATE users SET storage_quota_bytes = ? WHERE id = ?`).run(8000, bob.userId);
+
+    await share(alice, bob, small);
+    await share(alice, bob, small); // replaces the first share; still 3000 bytes for Bob
+    expect((await vault(bob)).usageBytes).toBe(3000);
+
+    const refused = await shareRaw(alice, bob, big);
+    expect(refused.status).toBe(413);
+    expect((await refused.json()).error).toMatch(/enough free storage/);
+    expect((await vault(bob)).usageBytes).toBe(3000);
+  }, 60_000);
+
+  it("received files count toward the recipient's upload quota", async () => {
+    const alice = await signUp('halice');
+    const bob = await signUp('hbob', { keypair: true });
+    const id = await uploadFile(alice, sbox(5000), { purpose: 'share' });
+    await getDatabase().prepare(`UPDATE users SET storage_quota_bytes = ? WHERE id = ?`).run(8000, bob.userId);
+    const { shareId } = await share(alice, bob, id);
+
+    expect((await startUpload(bob, 4000)).status).toBe(413);
+    await revoke(alice, shareId!);
+    expect((await startUpload(bob, 4000)).status).toBe(201);
+  }, 60_000);
+});
+
 describe('deployment settings', () => {
   it('new accounts get a 25 MB quota unless USER_STORAGE_QUOTA_BYTES says otherwise', async () => {
     const prev = process.env.USER_STORAGE_QUOTA_BYTES;

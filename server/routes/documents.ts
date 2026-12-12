@@ -5,7 +5,7 @@ import { getDatabase, type Db } from '../db.js';
 import { generateUuid, isValidKekEnvelopePayload } from '../crypto.js';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware.js';
 import { audit } from '../audit.js';
-import { activeShare, hiddenBytes, LIVE_DOC, liveBytes, quotaError, RETENTION_MS } from '../retention.js';
+import { activeShare, hiddenBytes, LIVE_DOC, purgeSharedFiles, quotaError, receivedBytes, RETENTION_MS, usedBytes } from '../retention.js';
 import {
   CHUNK_SIZE,
   ChunkWriter,
@@ -83,7 +83,7 @@ function parseUploadMeta(raw: {
 
 /** Bytes still free for this user: under the quota, and under 2x quota counting hidden files. */
 async function remainingBytes(db: Db, userId: string, quota: number): Promise<number> {
-  const live = await liveBytes(db, userId);
+  const live = await usedBytes(db, userId);
   const reserved = (
     (await db.prepare(`SELECT COALESCE(SUM(total_size), 0) AS n FROM pending_uploads WHERE owner_id = ?`).get(userId)) as { n: number }
   ).n;
@@ -143,6 +143,16 @@ documentsRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res: Res
   const userId = req.user!.id;
   const db = getDatabase();
 
+  // Refreshing the vault settles storage first: this user's sent-only files whose shares were all
+  // revoked or have expired are removed for good, so usageBytes reflects only what still exists.
+  // Idempotent, and limited to data no one can use any more. Best effort: a failure here must not
+  // stop the vault from loading; periodic maintenance retries it.
+  try {
+    await purgeSharedFiles(Date.now(), userId);
+  } catch (err) {
+    console.error('[SecureBox] Vault refresh cleanup failed:', err instanceof Error ? err.message : err);
+  }
+
   const docs = await db
     .prepare(`
       SELECT
@@ -155,9 +165,12 @@ documentsRouter.get('/', requireAuth, async (req: AuthenticatedRequest, res: Res
     `)
     .all(userId);
 
+  const received = await receivedBytes(db, userId);
   res.json({
     documents: docs,
-    usageBytes: await liveBytes(db, userId),
+    /** Storage in use: the user's own files plus files actively shared with them (receivedBytes). */
+    usageBytes: (await usedBytes(db, userId)),
+    receivedBytes: received,
     quotaBytes: req.user!.storageQuotaBytes,
     /** Recently deleted and archived files: not counted in usageBytes, removed after 7 days. */
     hiddenBytes: await hiddenBytes(db, userId),
@@ -634,7 +647,7 @@ documentsRouter.post('/:id/restore', requireAuth, requireCsrf, async (req: Authe
       .prepare(`SELECT ciphertext_size FROM documents WHERE id = ? AND owner_id = ? AND deleted_at IS NOT NULL AND archive_id IS NULL AND deleted_at + ? > ?`)
       .get(docId, userId, RETENTION_MS, now)) as { ciphertext_size: number } | undefined;
     if (!doc) return 'missing';
-    if ((await liveBytes(db, userId)) + doc.ciphertext_size > req.user!.storageQuotaBytes) return 'quota';
+    if ((await usedBytes(db, userId)) + doc.ciphertext_size > req.user!.storageQuotaBytes) return 'quota';
     await db.prepare(`UPDATE documents SET deleted_at = NULL, updated_at = ? WHERE id = ?`).run(now, docId);
     return 'ok';
   });

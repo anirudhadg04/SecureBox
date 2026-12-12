@@ -3,7 +3,7 @@ import { getDatabase } from '../db.js';
 import { generateUuid, isValidKekEnvelopePayload } from '../crypto.js';
 import { AuthenticatedRequest, requireAuth, requireCsrf } from '../middleware.js';
 import { audit } from '../audit.js';
-import { activeShare, LIVE_DOC, shareTtlMs } from '../retention.js';
+import { activeShare, LIVE_DOC, purgeSharedFiles, shareTtlMs, usedBytes } from '../retention.js';
 
 export const sharingRouter = Router();
 
@@ -303,7 +303,9 @@ sharingRouter.post('/share', requireAuth, requireCsrf, async (req: Authenticated
   const db = getDatabase();
 
   // Verify sender is owner of the document
-  const doc = await db.prepare(`SELECT d.id, d.name FROM documents d WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`).get(documentId, senderId);
+  const doc = (await db
+    .prepare(`SELECT d.id, d.name, d.ciphertext_size FROM documents d WHERE d.id = ? AND d.owner_id = ? AND ${LIVE_DOC}`)
+    .get(documentId, senderId)) as { id: string; name: string; ciphertext_size: number } | undefined;
   if (!doc) {
     audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: String(documentId), status: 'denied', details: { reason: 'not_owner' } });
     res.status(404).json({ error: 'Document not found or you are not the owner.' });
@@ -312,10 +314,10 @@ sharingRouter.post('/share', requireAuth, requireCsrf, async (req: Authenticated
 
   // Look up recipient
   const recipient = await db.prepare(`
-    SELECT u.id, u.username, k.key_version
+    SELECT u.id, u.username, u.storage_quota_bytes, k.key_version
     FROM users u LEFT JOIN user_keypairs k ON k.user_id = u.id
     WHERE lower(u.username) = ?
-  `).get(recipientUsername.trim().toLowerCase()) as { id: string; username: string; key_version: number | null } | undefined;
+  `).get(recipientUsername.trim().toLowerCase()) as { id: string; username: string; storage_quota_bytes: number; key_version: number | null } | undefined;
 
   if (!recipient) {
     audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: documentId, status: 'failure', details: { reason: 'unknown_recipient' } });
@@ -342,29 +344,47 @@ sharingRouter.post('/share', requireAuth, requireCsrf, async (req: Authenticated
   // Shares expire so free hosting storage frees itself; see retention.purgeSharedFiles.
   const expiresAt = now + shareTtlMs();
 
-  // Revoke any previous active share for this document and recipient
-  await db.prepare(`
-    UPDATE document_shares SET status = 'revoked', revoked_at = ?
-    WHERE document_id = ? AND recipient_id = ? AND status = 'active'
-  `).run(now, documentId, recipient.id);
+  // A received file uses the recipient's storage while the share is active, so it must fit. The
+  // capacity check, the replacement of an earlier share and the insert run in one transaction so
+  // concurrent shares cannot jointly overfill the recipient. (The recipient can free the space at
+  // any time by removing the share, so this cannot be used to lock someone out of their storage.)
+  const fits = await db.transaction(async (db) => {
+    const alreadyReceiving = await db
+      .prepare(`SELECT 1 FROM document_shares s WHERE s.document_id = ? AND s.recipient_id = ? AND s.archive_id IS NULL AND ${activeShare('s')}`)
+      .get(documentId, recipient.id);
+    if (!alreadyReceiving && (await usedBytes(db, recipient.id)) + doc.ciphertext_size > recipient.storage_quota_bytes) return false;
 
-  // Insert share
-  await db.prepare(`
-    INSERT INTO document_shares (
-      id, document_id, sender_id, recipient_id, wrapped_key_recipient,
-      ephemeral_public_key_jwk, permission, status, created_at, recipient_key_version, expires_at
-    ) VALUES (?, ?, ?, ?, ?, ?, 'read', 'active', ?, ?, ?)
-  `).run(
-    shareId,
-    documentId,
-    senderId,
-    recipient.id,
-    wrappedKeyRecipient,
-    JSON.stringify(ephemeralPublicKeyJwk),
-    now,
-    recipient.key_version,
-    expiresAt
-  );
+    // Revoke any previous active share for this document and recipient
+    await db.prepare(`
+      UPDATE document_shares SET status = 'revoked', revoked_at = ?
+      WHERE document_id = ? AND recipient_id = ? AND status = 'active'
+    `).run(now, documentId, recipient.id);
+
+    // Insert share
+    await db.prepare(`
+      INSERT INTO document_shares (
+        id, document_id, sender_id, recipient_id, wrapped_key_recipient,
+        ephemeral_public_key_jwk, permission, status, created_at, recipient_key_version, expires_at
+      ) VALUES (?, ?, ?, ?, ?, ?, 'read', 'active', ?, ?, ?)
+    `).run(
+      shareId,
+      documentId,
+      senderId,
+      recipient.id,
+      wrappedKeyRecipient,
+      JSON.stringify(ephemeralPublicKeyJwk),
+      now,
+      recipient.key_version,
+      expiresAt
+    );
+    return true;
+  });
+
+  if (!fits) {
+    audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document', resourceId: documentId, status: 'failure', details: { reason: 'recipient_storage_full' } });
+    res.status(413).json({ error: 'The recipient does not have enough free storage to receive this file.' });
+    return;
+  }
 
   audit(req, { userId: senderId, action: 'sharing.share', resourceType: 'document_share', resourceId: shareId, status: 'success', details: { documentId, recipientId: recipient.id } });
 
@@ -476,13 +496,14 @@ sharingRouter.post('/revoke', requireAuth, requireCsrf, async (req: Authenticate
 
   const db = getDatabase();
 
-  // Ensure caller is sender or document owner
+  // The sender / document owner can revoke a share, and the recipient can remove it from their
+  // "Shared with me" (which frees the storage it uses on both sides).
   const share = await db.prepare(`
-    SELECT s.id, s.document_id, s.sender_id, d.owner_id
+    SELECT s.id, s.document_id, s.sender_id, s.recipient_id, d.owner_id
     FROM document_shares s
     JOIN documents d ON s.document_id = d.id
-    WHERE s.id = ? AND (s.sender_id = ? OR d.owner_id = ?)
-  `).get(shareId, userId, userId);
+    WHERE s.id = ? AND (s.sender_id = ? OR d.owner_id = ? OR s.recipient_id = ?)
+  `).get(shareId, userId, userId, userId);
 
   if (!share) {
     audit(req, { userId, action: 'sharing.revoke', resourceType: 'document_share', resourceId: String(shareId), status: 'denied' });
@@ -493,6 +514,16 @@ sharingRouter.post('/revoke', requireAuth, requireCsrf, async (req: Authenticate
   const now = Date.now();
   await db.prepare(`UPDATE document_shares SET status = 'revoked', revoked_at = ? WHERE id = ?`).run(now, shareId);
 
-  audit(req, { userId, action: 'sharing.revoke', resourceType: 'document_share', resourceId: shareId, status: 'success' });
-  res.json({ message: 'Document share grant revoked successfully.' });
+  // A file uploaded only to be sent has no purpose once its last share is revoked: remove it (and
+  // its bytes) for good now, so the owner's storage is freed immediately rather than at the next
+  // maintenance run. Vault files are untouched. Best effort: the revoke itself already succeeded.
+  let filesRemoved = 0;
+  try {
+    filesRemoved = (await purgeSharedFiles(now, (share as { owner_id: string }).owner_id)).documents;
+  } catch (err) {
+    console.error('[SecureBox] Post-revoke cleanup failed:', err instanceof Error ? err.message : err);
+  }
+
+  audit(req, { userId, action: 'sharing.revoke', resourceType: 'document_share', resourceId: shareId, status: 'success', details: { filesRemoved } });
+  res.json({ message: 'Document share grant revoked successfully.', filesRemoved });
 });

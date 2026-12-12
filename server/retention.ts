@@ -225,17 +225,44 @@ export async function hiddenBytes(db: Db, userId: string): Promise<number> {
   ).n;
 }
 
+/** Bytes of the user's own live documents (vault files and files uploaded to send). */
 export async function liveBytes(db: Db, userId: string): Promise<number> {
   return ((await db.prepare(`SELECT COALESCE(SUM(ciphertext_size), 0) AS n FROM documents d WHERE d.owner_id = ? AND ${LIVE_DOC}`).get(userId)) as { n: number }).n;
 }
 
 /**
- * Upload check. Hidden documents do not count toward the quota, but live + hidden storage is
- * capped at twice the quota, so deleting cannot be used to fill the disk. (There is deliberately
- * no "delete forever now": that would let a hijacked session destroy data immediately.)
+ * Bytes of other people's files currently shared with the user. A file received through an active
+ * share uses the recipient's storage too, until the share is revoked (by either side) or expires;
+ * each file counts once however many times it was shared.
+ */
+export async function receivedBytes(db: Db, userId: string): Promise<number> {
+  return (
+    (await db
+      .prepare(
+        `SELECT COALESCE(SUM(d.ciphertext_size), 0) AS n FROM documents d
+         WHERE d.owner_id != ? AND ${LIVE_DOC}
+           AND EXISTS (
+             SELECT 1 FROM document_shares s
+             WHERE s.document_id = d.id AND s.recipient_id = ? AND s.archive_id IS NULL AND ${activeShare('s')}
+           )`
+      )
+      .get(userId, userId)) as { n: number }
+  ).n;
+}
+
+/** Storage the user is consuming: their own live files plus files actively shared with them. */
+export async function usedBytes(db: Db, userId: string): Promise<number> {
+  return (await liveBytes(db, userId)) + (await receivedBytes(db, userId));
+}
+
+/**
+ * Upload check. Used storage counts the user's own live files and files actively shared with them.
+ * Hidden documents do not count toward the quota, but used + hidden storage is capped at twice the
+ * quota, so deleting cannot be used to fill the disk. (There is deliberately no "delete forever
+ * now": that would let a hijacked session destroy data immediately.)
  */
 export async function quotaError(db: Db, userId: string, quotaBytes: number, addBytes: number): Promise<string | null> {
-  const live = await liveBytes(db, userId);
+  const live = await usedBytes(db, userId);
   if (live + addBytes > quotaBytes) return 'Storage quota exceeded. Please free up space before uploading.';
   if (live + (await hiddenBytes(db, userId)) + addBytes > 2 * quotaBytes) {
     return 'Recently deleted files are using the rest of your space. They are removed for good within 7 days of deletion.';
@@ -275,26 +302,48 @@ export async function purgeExpired(now = Date.now()): Promise<{ documents: numbe
 }
 
 /**
- * Frees storage used for sending: marks expired shares, then deletes share-only documents that
- * have no usable share left (expired, revoked, or never shared within the grace period).
+ * Frees storage used for sending: marks expired shares, then permanently deletes share-only
+ * documents that have no usable share left. A file whose shares were all revoked or have expired
+ * goes at once; a file that was never shared gets SHARE_ONLY_GRACE_MS first, because the share is
+ * created by a separate request right after the upload. Only share-only documents are touched:
+ * vault files and "Recently deleted" keep their retention window.
+ *
+ * With `userId` the sweep is limited to files that user sent or was sent (run on revoke and on
+ * vault refresh by either side, so both storage meters are right immediately); without it, every
+ * user's (periodic maintenance). Either way it only removes files no one can use any more.
  */
-export async function purgeSharedFiles(now = Date.now()): Promise<{ expiredShares: number; documents: number }> {
+export async function purgeSharedFiles(
+  now = Date.now(),
+  userId?: string
+): Promise<{ expiredShares: number; documents: number }> {
   const db = getDatabase();
+  const scoped = userId !== undefined;
   const expiredShares = (
-    await db.prepare(`UPDATE document_shares SET status = 'expired' WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?`).run(now)
+    await db
+      .prepare(
+        `UPDATE document_shares SET status = 'expired'
+         WHERE status = 'active' AND expires_at IS NOT NULL AND expires_at <= ?${scoped ? ' AND (sender_id = ? OR recipient_id = ?)' : ''}`
+      )
+      .run(...(scoped ? [now, userId, userId] : [now]))
   ).changes;
   let docs: Array<{ id: string; storage_path: string }> = [];
   await db.transaction(async (tx) => {
     docs = (await tx
       .prepare(
         `SELECT d.id, d.storage_path FROM documents d
-         WHERE d.share_only = 1 AND d.created_at <= ?
+         WHERE d.share_only = 1${
+           scoped ? ' AND (d.owner_id = ? OR EXISTS (SELECT 1 FROM document_shares r WHERE r.document_id = d.id AND r.recipient_id = ?))' : ''
+         }
            AND NOT EXISTS (
              SELECT 1 FROM document_shares s
              WHERE s.document_id = d.id AND s.archive_id IS NULL AND s.status = 'active' AND (s.expires_at IS NULL OR s.expires_at > ?)
+           )
+           AND (
+             d.created_at <= ?
+             OR EXISTS (SELECT 1 FROM document_shares s WHERE s.document_id = d.id)
            )`
       )
-      .all(now - SHARE_ONLY_GRACE_MS, now)) as Array<{ id: string; storage_path: string }>;
+      .all(...(scoped ? [userId, userId] : []), now, now - SHARE_ONLY_GRACE_MS)) as Array<{ id: string; storage_path: string }>;
     await hardDeleteDocuments(tx, docs);
   });
   for (const doc of docs) await deleteStoredBytes(db, doc);
