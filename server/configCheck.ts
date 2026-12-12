@@ -31,12 +31,28 @@ export function findConfigProblems(env: NodeJS.ProcessEnv = process.env): string
   return problems;
 }
 
+/**
+ * Where the database lives, safe to log: the host of a remote (Turso) URL without credentials or
+ * query string, or "local file" for SQLite on disk. The auth token is never part of it.
+ */
+export function describeDatabaseTarget(env: NodeJS.ProcessEnv = process.env): string {
+  const url = env.DATABASE_URL || env.TURSO_DATABASE_URL;
+  if (!url || url.startsWith('file:') || url === ':memory:') return 'local file';
+  try {
+    const { protocol, host } = new URL(url);
+    return `${protocol}//${host}`;
+  } catch {
+    return 'remote (unparseable URL)';
+  }
+}
+
 let reported = false;
 
-/** Logs configuration problems once per process. */
+/** Logs the database target and any configuration problems, once per process. */
 export function reportConfigProblems(): void {
   if (reported) return;
   reported = true;
+  if (process.env.NODE_ENV !== 'test') console.log(`[SecureBox] Database: ${describeDatabaseTarget()}`);
   for (const problem of findConfigProblems()) {
     console.warn(`[SecureBox] Config warning: ${problem}`);
   }

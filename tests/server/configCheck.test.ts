@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { findConfigProblems } from '../../server/configCheck';
+import { describeDatabaseTarget, findConfigProblems } from '../../server/configCheck';
 
 const complete = {
   NODE_ENV: 'production',
@@ -50,5 +50,14 @@ describe('Production config check', () => {
 
   it('flags insecure cookies outside Vercel', () => {
     expect(problemsWith({ ...complete, COOKIE_SECURE: 'false' })).toEqual([expect.stringContaining('COOKIE_SECURE=false')]);
+  });
+
+  it('describes the database target without credentials', () => {
+    expect(describeDatabaseTarget({})).toBe('local file');
+    expect(describeDatabaseTarget({ DATABASE_URL: 'file:./data/securebox.db' })).toBe('local file');
+    expect(describeDatabaseTarget({ DATABASE_URL: 'libsql://securebox-org.aws-ap-south-1.turso.io', DATABASE_AUTH_TOKEN: 'secret-token' })).toBe(
+      'libsql://securebox-org.aws-ap-south-1.turso.io',
+    );
+    expect(describeDatabaseTarget({ TURSO_DATABASE_URL: 'libsql://user:pass@db.turso.io?authToken=secret' })).toBe('libsql://db.turso.io');
   });
 });
