@@ -11,6 +11,7 @@ import { documentsRouter } from './routes/documents.js';
 import { sharingRouter } from './routes/sharing.js';
 import { recoveryRouter } from './routes/recovery.js';
 import { runMaintenance } from './retention.js';
+import { reportConfigProblems } from './configCheck.js';
 
 dotenv.config();
 
@@ -35,6 +36,9 @@ export function createApp(): express.Express {
 
   // Open the database (schema migrates on first use).
   getDatabase();
+
+  // Warn in the logs about production settings that are missing or unsafe.
+  reportConfigProblems();
 
   // Basic security headers
   app.use((_req, res, next) => {
