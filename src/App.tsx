@@ -15,7 +15,6 @@ import {
   Layers,
   Sparkles,
   ArrowRight,
-  Palette,
 } from 'lucide-react';
 import type { LucideIcon } from 'lucide-react';
 import { EncryptPanel } from './ui/components/EncryptPanel';
@@ -30,9 +29,6 @@ import { EmailConfirmationBanner, EmailConfirmationGate } from './ui/components/
 import { ToastViewport } from './ui/components/common/Toast';
 import { SessionPill } from './ui/components/common/SessionPill';
 import { PipelineCard } from './ui/components/common/PipelineCard';
-import { AppearanceModal } from './ui/components/AppearanceModal';
-import { applyAppearance, loadAppearance, sanitizeAppearance, saveAppearance } from './ui/appearance';
-import type { Appearance } from './ui/appearance';
 
 export type NavigationSection =
   | 'encrypt'
@@ -48,9 +44,6 @@ const AppContent: React.FC = () => {
   const [authModalMode, setAuthModalMode] = useState<'login' | 'register'>('register');
   // Token from an emailed password-reset link (/#reset-token=...). Read once, then scrubbed from the URL.
   const [resetLinkToken, setResetLinkToken] = useState<string>('');
-  // UI theme / accent / glass intensity: allowlisted values, applied as data-* tokens only.
-  const [appearance, setAppearance] = useState<Appearance>(loadAppearance);
-  const [showAppearance, setShowAppearance] = useState<boolean>(false);
 
   useEffect(() => {
     const match = window.location.hash.match(/^#reset-token=([^&]+)/);
@@ -303,18 +296,8 @@ const AppContent: React.FC = () => {
     return 'Good evening';
   }, []);
 
-  const renderBackdrop = (count: 2 | 4) => (
-    <div className="lava-lamp-bg" aria-hidden="true">
-      <div className="blob blob-1" />
-      <div className="blob blob-2" />
-      {count === 4 && <div className="blob blob-3" />}
-      {count === 4 && <div className="blob blob-4" />}
-    </div>
-  );
-
   const renderSplash = (title: string, subtitle: string) => (
     <div className="app-viewport">
-      {renderBackdrop(2)}
       <div className="glass-window" style={{ alignItems: 'center', justifyContent: 'center' }}>
         <div className="panel-card splash-card" role="status" aria-live="polite">
           <div className="splash-spinner" aria-hidden="true" />
@@ -354,23 +337,10 @@ const AppContent: React.FC = () => {
     </button>
   );
 
-  const quickActions: Array<{
-    section: NavigationSection;
-    Icon: LucideIcon;
-    label: string;
-  }> = [
-    { section: 'encrypt', Icon: Lock, label: 'Encrypt Files' },
-    { section: 'decrypt', Icon: Unlock, label: 'Decrypt File' },
-    { section: 'vault', Icon: HardDrive, label: 'Open Vault' },
-    { section: 'shared-with-me', Icon: Share2, label: 'Shared Files' },
-  ];
-
   const showHero = activeSection === 'encrypt' || activeSection === 'decrypt';
 
   return (
     <div className="app-viewport">
-      {renderBackdrop(4)}
-
       <div className="glass-window">
         {/* Floating sidebar */}
         <aside className="glass-sidebar" aria-label="Main Navigation">
@@ -562,122 +532,38 @@ const AppContent: React.FC = () => {
             </div>
 
             <div className="topbar-actions">
-              <button
-                type="button"
-                className="ks-icon-btn topbar-icon-btn"
-                onClick={() => setShowAppearance(true)}
-                title="UI options"
-                aria-label="UI options"
-                aria-haspopup="dialog"
-              >
-                <Palette size={18} aria-hidden="true" />
-              </button>
               <SessionPill signedIn={Boolean(user)} />
             </div>
           </div>
 
           {showHero && (
-            <div className="hero-row">
-              <section className="hero-card" aria-labelledby="hero-title">
-                <svg className="hero-mountains" viewBox="0 0 800 300" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
-                  <defs>
-                    <linearGradient id="sbMountainFar" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#a497ff" stopOpacity="0.30" />
-                      <stop offset="100%" stopColor="#2a2260" stopOpacity="0" />
-                    </linearGradient>
-                    <linearGradient id="sbMountainMid" x1="0" y1="0" x2="1" y2="1">
-                      <stop offset="0%" stopColor="#7b6cf0" stopOpacity="0.30" />
-                      <stop offset="100%" stopColor="#1b1545" stopOpacity="0.05" />
-                    </linearGradient>
-                    <linearGradient id="sbMountainNear" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#3d3192" stopOpacity="0.55" />
-                      <stop offset="100%" stopColor="#140f33" stopOpacity="0.2" />
-                    </linearGradient>
-                    <radialGradient id="sbPeakGlow" cx="0.5" cy="0.5" r="0.5">
-                      <stop offset="0%" stopColor="#d9d0ff" stopOpacity="0.55" />
-                      <stop offset="100%" stopColor="#d9d0ff" stopOpacity="0" />
-                    </radialGradient>
-                    <linearGradient id="sbMist" x1="0" y1="0" x2="0" y2="1">
-                      <stop offset="0%" stopColor="#b9a8ff" stopOpacity="0" />
-                      <stop offset="100%" stopColor="#b9a8ff" stopOpacity="0.14" />
-                    </linearGradient>
-                  </defs>
-                  <g transform="translate(0 34)">
-                  <ellipse cx="612" cy="40" rx="110" ry="46" fill="url(#sbPeakGlow)" />
-                  <path d="M0 210 C60 190 90 170 140 175 C190 180 220 150 270 140 C320 130 350 160 400 150 C450 140 480 90 530 70 C560 58 590 30 612 22 C640 40 660 70 690 80 C730 95 760 110 800 120 L800 300 L0 300 Z" fill="url(#sbMountainFar)" />
-                  <path d="M612 22 C600 50 585 75 560 98 C590 88 610 70 625 52 Z" fill="#e6e0ff" fillOpacity="0.1" />
-                  <path d="M0 250 C70 225 120 215 180 220 C240 225 280 190 340 185 C400 180 430 210 490 205 C550 200 600 160 660 165 C720 170 760 190 800 185 L800 300 L0 300 Z" fill="url(#sbMountainMid)" />
-                  <path d="M0 285 C90 260 170 262 250 270 C330 278 400 245 480 248 C560 251 640 272 720 262 C760 257 790 252 800 250 L800 300 L0 300 Z" fill="url(#sbMountainNear)" />
-                  <rect x="0" y="200" width="800" height="100" fill="url(#sbMist)" />
-                  </g>
-                </svg>
-                <div className="hero-stars" aria-hidden="true" />
-
-                <div className="hero-heading">
-                  <span className="hero-accent" aria-hidden="true" />
-                  <div>
-                    <h1 id="hero-title" className="hero-title">
-                      {greeting}
-                      {user ? `, ${user.username}` : ''}.
-                    </h1>
-                    <p className="hero-sub">Your files are encrypted before they leave this browser.</p>
-                  </div>
-                </div>
-
-                <div className="quick-actions">
-                  {quickActions.map(({ section, Icon, label }) => (
-                    <button
-                      type="button"
-                      key={section}
-                      className={`quick-tile ${activeSection === section ? 'is-current' : ''}`}
-                      onClick={() => handleNavClick(section)}
-                      aria-current={activeSection === section ? 'page' : undefined}
-                    >
-                      <Icon size={26} aria-hidden={true} />
-                      <span>{label}</span>
-                    </button>
-                  ))}
-                </div>
-              </section>
-
-              <aside className="status-widget" aria-label="Protection status">
-                <div className="status-widget-title">
-                  <span>Protection</span>
-                  <span className="nav-chip is-accent">{user ? 'Signed in' : 'Guest'}</span>
-                </div>
-                <div className="status-row">
-                  <span className="status-row-icon is-ok" aria-hidden="true">
-                    <Check size={18} strokeWidth={3} />
-                  </span>
-                  <div className="status-row-text">
-                    <div className="status-row-label">AES-256-GCM</div>
-                    <div className="status-row-sub">Authenticated, in-browser</div>
-                  </div>
-                </div>
-                <div className="status-row">
-                  <span className="status-row-icon" aria-hidden="true">
-                    <KeyRound size={18} />
-                  </span>
-                  <div className="status-row-text">
-                    <div className="status-row-label">Keys stay on this device</div>
-                    <div className="status-row-sub">The server never sees plaintext</div>
-                  </div>
-                </div>
-                <div className="status-row">
-                  <span className="status-row-icon" aria-hidden="true">
-                    <Users size={18} />
-                  </span>
-                  <div className="status-row-text">
-                    <div className="status-row-label">Sharing</div>
-                    <div className="status-row-sub">
-                      {user
-                        ? `${sharedWithMeList.length} received · ${sharedByMeList.length} sent`
-                        : 'Sign in to share with ECDH P-256'}
-                    </div>
-                  </div>
-                </div>
-              </aside>
-            </div>
+            <header className="hero-row">
+              <div>
+                <h1 className="hero-title">
+                  {greeting}
+                  {user ? `, ${user.username}` : ''}
+                </h1>
+                <p className="hero-sub">
+                  {activeSection === 'encrypt'
+                    ? 'Files are encrypted in this browser before anything is saved or shared.'
+                    : 'Open a .sbox file with its key. Decryption happens entirely on this device.'}
+                </p>
+              </div>
+              <ul className="hero-badges" aria-label="Protection status">
+                <li className="hero-badge is-ok">
+                  <Check size={14} strokeWidth={3} aria-hidden="true" />
+                  AES-256-GCM
+                </li>
+                <li className="hero-badge">
+                  <KeyRound size={14} aria-hidden="true" />
+                  Keys stay on this device
+                </li>
+                <li className="hero-badge">
+                  <Users size={14} aria-hidden="true" />
+                  {user ? `${sharedWithMeList.length} received · ${sharedByMeList.length} sent` : 'Guest mode'}
+                </li>
+              </ul>
+            </header>
           )}
 
           {/* Active View Display */}
@@ -812,19 +698,6 @@ const AppContent: React.FC = () => {
           </footer>
         </main>
       </div>
-
-      {showAppearance && (
-        <AppearanceModal
-          current={appearance}
-          onApply={(value) => {
-            const clean = sanitizeAppearance(value);
-            saveAppearance(clean);
-            applyAppearance(clean);
-            setAppearance(clean);
-          }}
-          onClose={() => setShowAppearance(false)}
-        />
-      )}
 
       <RecoveryKitModal />
       <ToastViewport />
