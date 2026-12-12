@@ -129,6 +129,11 @@ jobs:
       - name: Pull Vercel production settings and environment variables
         run: vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
 
+      - name: Remove non-Vercel Python files before build
+        # .vercelignore only applies to remote uploads; `vercel build` runs locally and
+        # triggers `uv` if requirements.txt is present in the root directory.
+        run: rm -f main.py requirements.txt
+
       - name: Build
         run: vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
 
