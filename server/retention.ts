@@ -273,6 +273,7 @@ export async function quotaError(db: Db, userId: string, quotaBytes: number, add
 /** Permanently deletes documents (bytes, shares, row). Explicit, so it never relies on FK cascades. */
 async function hardDeleteDocuments(db: Db, docs: Array<{ id: string; storage_path: string }>): Promise<void> {
   for (const doc of docs) {
+    await db.prepare(`DELETE FROM library_items WHERE document_id = ?`).run(doc.id);
     await db.prepare(`DELETE FROM document_shares WHERE document_id = ?`).run(doc.id);
     await db.prepare(`DELETE FROM documents WHERE id = ?`).run(doc.id);
   }

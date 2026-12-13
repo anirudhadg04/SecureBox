@@ -71,7 +71,7 @@ SecureBox is a full-stack document protection vault and encrypted sharing platfo
 - **`server/retention.ts`**: Soft delete, restore points, quota checks, share expiry, and `runMaintenance` (purges, expired shares, send-only files, unfinished uploads, expired sessions and rate-limit counters).
 - **`server/crypto.ts`**: Server-side PBKDF2-SHA512 password hashing (600,000 iterations), random token generation, and SHA-256 token hashing.
 - **`server/middleware.ts`**: `sessionMiddleware`, `requireAuth`, `requireCsrf`, and rate limiters (in memory, or in the `rate_limits` table on serverless).
-- **`server/routes/`**: Modular routers for `auth.ts`, `documents.ts`, `sharing.ts`, and `recovery.ts`.
+- **`server/routes/`**: Modular routers for `auth.ts`, `documents.ts`, `sharing.ts`, `recovery.ts`, and `libraries.ts`.
 
 ---
 
@@ -119,10 +119,13 @@ SecureBox is a full-stack document protection vault and encrypted sharing platfo
 
 Also: `user_keypair_history`, `recovery_kits`, `vault_archives` (key rotation, recovery and restore points), and `server_secrets` (server-side secret for stable decoy sign-in parameters).
 
+- `libraries` / `library_items`: Per-user folders of documents the user owns. An item records `direction` (`own`/`sent`/`received`) and `counterpart_id`. A received file is filed as a copy (`documents.copied_from` = the sender's document id) whose key the browser re-wraps under the recipient's KEK, so it outlives the share. Removing an item or a library never deletes a document.
+
 ### REST Endpoints
 - **Auth (`/api/auth`)**: `POST /register`, `POST /login`, `POST /logout`, `GET /me`, `POST /forgot-password`, `POST /reset-password`
 - **Documents (`/api/documents`)**: `GET /`, `POST /` (legacy JSON), `POST /upload` (single streaming request, self-hosted), chunked upload `POST /uploads` → `PUT /uploads/:id/chunks/:seq` → `POST /uploads/:id/complete`, chunked download `GET /:id/manifest` + `GET /:id/chunks/:seq`, `GET /:id/download`, `POST /:id/keep`, `PATCH /:id/wrapped-key`, `DELETE /:id`, `GET /deleted`, `POST /:id/restore`
 - **Sharing (`/api/sharing`)**: `GET /public-key/:username`, `POST /keypair`, `GET /keypair`, `POST /share`, `GET /shared-with-me`, `GET /shared-by-me`, `POST /revoke`
+- **Libraries (`/api/libraries`)**: `GET /`, `POST /`, `GET /:id`, `PATCH /:id`, `DELETE /:id`, `POST /:id/items` (`{ documentId }`, a sent `{ shareId }`, or a received `{ shareId, wrappedKeyOwner, removeShare? }` that copies the file into the caller's storage), `DELETE /:id/items/:documentId`
 - **Health**: `GET /api/health`
 - **Maintenance**: `GET /api/cron/retention` (requires `Authorization: Bearer $CRON_SECRET`)
 

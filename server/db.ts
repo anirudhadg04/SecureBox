@@ -574,6 +574,37 @@ export async function initSchema(db: Db): Promise<void> {
     );
     CREATE INDEX IF NOT EXISTS idx_email_verifications_user ON email_verifications(user_id);
   `);
+
+  // Libraries: named folders ("projects") a user files documents into, typically the files they
+  // exchange with one collaborator. An item always points at a document the library's owner owns:
+  // a received file is first copied into the recipient's own storage (copied_from = the sender's
+  // document id), so it outlives the share. Removing a library or an item never deletes a document.
+  await migrateAddColumn(db, 'documents', 'copied_from', 'TEXT');
+  await db.exec(`
+    CREATE TABLE IF NOT EXISTS libraries (
+      id TEXT PRIMARY KEY,
+      owner_id TEXT NOT NULL,
+      name TEXT NOT NULL,
+      created_at INTEGER NOT NULL,
+      updated_at INTEGER NOT NULL,
+      FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_libraries_owner ON libraries(owner_id);
+
+    CREATE TABLE IF NOT EXISTS library_items (
+      library_id TEXT NOT NULL,
+      document_id TEXT NOT NULL,
+      direction TEXT NOT NULL CHECK (direction IN ('own', 'sent', 'received')),
+      counterpart_id TEXT,
+      added_at INTEGER NOT NULL,
+      PRIMARY KEY (library_id, document_id),
+      FOREIGN KEY (library_id) REFERENCES libraries(id) ON DELETE CASCADE,
+      FOREIGN KEY (document_id) REFERENCES documents(id) ON DELETE CASCADE,
+      FOREIGN KEY (counterpart_id) REFERENCES users(id) ON DELETE SET NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_library_items_document ON library_items(document_id);
+    CREATE INDEX IF NOT EXISTS idx_documents_copied_from ON documents(owner_id, copied_from);
+  `);
 }
 
 /** Idempotent ALTER TABLE ADD COLUMN for databases created before a column existed. */

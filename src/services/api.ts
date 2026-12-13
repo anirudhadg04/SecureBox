@@ -88,6 +88,31 @@ export interface SharedByMeDocumentItem {
   file_count: number;
 }
 
+/** A named folder ("project") of documents, usually the files exchanged with one collaborator. */
+export interface Library {
+  id: string;
+  name: string;
+  created_at: number;
+  updated_at: number;
+  item_count: number;
+  total_size: number;
+  /** Usernames the filed documents were sent to or received from. */
+  collaborators: string[];
+}
+
+/** A document filed in a library. Always one the user owns (received files are copied in). */
+export interface LibraryItem extends Omit<VaultDocument, 'active_shares_count'> {
+  direction: 'own' | 'sent' | 'received';
+  added_at: number;
+  counterpart_username: string | null;
+}
+
+/** What to file: an own document, a sent share, or a received share (re-wrapped key). */
+export type LibraryItemSource =
+  | { documentId: string }
+  | { shareId: string }
+  | { shareId: string; wrappedKeyOwner: string; removeShare: boolean };
+
 export interface RetiredKeypair {
   keyVersion: number;
   publicKeyJwk: JsonWebKey;
@@ -567,6 +592,38 @@ export class ApiService {
       method: 'POST',
       body: JSON.stringify({ shareId }),
     });
+  }
+
+  // Library endpoints
+  async listLibraries(): Promise<{ libraries: Library[] }> {
+    return this.request('/api/libraries');
+  }
+
+  async createLibrary(name: string): Promise<Library> {
+    return this.request('/api/libraries', { method: 'POST', body: JSON.stringify({ name }) });
+  }
+
+  async renameLibrary(id: string, name: string): Promise<{ id: string; name: string }> {
+    return this.request(`/api/libraries/${encodeURIComponent(id)}`, { method: 'PATCH', body: JSON.stringify({ name }) });
+  }
+
+  async deleteLibrary(id: string): Promise<{ message: string }> {
+    return this.request(`/api/libraries/${encodeURIComponent(id)}`, { method: 'DELETE' });
+  }
+
+  async getLibrary(id: string): Promise<{ library: Omit<Library, 'item_count' | 'total_size' | 'collaborators'>; items: LibraryItem[] }> {
+    return this.request(`/api/libraries/${encodeURIComponent(id)}`);
+  }
+
+  async addLibraryItem(
+    libraryId: string,
+    source: LibraryItemSource
+  ): Promise<{ documentId: string; direction: string; copied: boolean; alreadyFiled: boolean }> {
+    return this.request(`/api/libraries/${encodeURIComponent(libraryId)}/items`, { method: 'POST', body: JSON.stringify(source) });
+  }
+
+  async removeLibraryItem(libraryId: string, documentId: string): Promise<{ message: string }> {
+    return this.request(`/api/libraries/${encodeURIComponent(libraryId)}/items/${encodeURIComponent(documentId)}`, { method: 'DELETE' });
   }
 }
 

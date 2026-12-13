@@ -22,6 +22,7 @@ import type { LucideIcon } from 'lucide-react';
 import { EncryptPanel } from './ui/components/EncryptPanel';
 import { DecryptPanel } from './ui/components/DecryptPanel';
 import { VaultPanel } from './ui/components/VaultPanel';
+import { LibrariesPanel } from './ui/components/LibrariesPanel';
 import { AuthModal } from './ui/components/AuthModal';
 import { RecoveryKitModal } from './ui/components/RecoveryKitModal';
 import { AuthProvider, useAuth } from './ui/context/AuthContext';
@@ -42,7 +43,7 @@ export type NavigationSection =
   | 'vault'
   | 'shared-with-me'
   | 'shared-by-me'
-  | 'libraries-coming-soon';
+  | 'libraries';
 
 // Orbit around the backdrop planet, in the planet's own 1000x1000 box (planet radius 500), so it
 // stays centred on the globe at any size. The rocket sits on it, nose along the direction of travel.
@@ -145,7 +146,8 @@ const AppContent: React.FC = () => {
       if (
         activeSection === 'vault' ||
         activeSection === 'shared-with-me' ||
-        activeSection === 'shared-by-me'
+        activeSection === 'shared-by-me' ||
+        activeSection === 'libraries'
       ) {
         setActiveSection('encrypt');
       }
@@ -269,7 +271,7 @@ const AppContent: React.FC = () => {
   };
 
   const handleNavClick = (section: NavigationSection) => {
-    if (section === 'vault' || section === 'shared-with-me' || section === 'shared-by-me') {
+    if (section === 'vault' || section === 'shared-with-me' || section === 'shared-by-me' || section === 'libraries') {
       if (!user) {
         handleOpenAuth('register');
         return;
@@ -291,8 +293,8 @@ const AppContent: React.FC = () => {
         return 'Search shared files by name or sender...';
       case 'shared-by-me':
         return 'Search shared files by name or recipient...';
-      case 'libraries-coming-soon':
-        return 'Search unavailable';
+      case 'libraries':
+        return 'Search libraries, files or people...';
       default:
         return 'Search...';
     }
@@ -303,7 +305,7 @@ const AppContent: React.FC = () => {
       setSelectedCollaborator(null);
     } else {
       setSelectedCollaborator(username);
-      if (activeSection !== 'shared-with-me' && activeSection !== 'shared-by-me' && activeSection !== 'vault') {
+      if (activeSection !== 'shared-with-me' && activeSection !== 'shared-by-me' && activeSection !== 'vault' && activeSection !== 'libraries') {
         setActiveSection('shared-with-me');
       }
     }
@@ -410,7 +412,7 @@ const AppContent: React.FC = () => {
               <div className="sidebar-section-title">Documents</div>
               <div className="sidebar-nav-list">
                 {navItem('vault', HardDrive, 'Document Vault', !user ? <span className="nav-chip">Locked</span> : undefined)}
-                {navItem('libraries-coming-soon', Layers, 'Libraries', <span className="nav-chip">Soon</span>)}
+                {navItem('libraries', Layers, 'Libraries', !user ? <span className="nav-chip">Locked</span> : undefined)}
               </div>
             </div>
 
@@ -634,7 +636,7 @@ const AppContent: React.FC = () => {
 
             <EmailConfirmationBanner />
 
-            {vaultLocked && (activeSection === 'vault' || activeSection === 'shared-with-me' || activeSection === 'shared-by-me') && (
+            {vaultLocked && (activeSection === 'vault' || activeSection === 'shared-with-me' || activeSection === 'shared-by-me' || activeSection === 'libraries') && (
               <EmailConfirmationGate />
             )}
 
@@ -696,24 +698,13 @@ const AppContent: React.FC = () => {
               />
             )}
 
-            {activeSection === 'libraries-coming-soon' && (
-              <div className="panel-card" style={{ textAlign: 'center', padding: '60px 24px' }}>
-                <Layers size={48} color="var(--sb-primary)" style={{ margin: '0 auto 16px', opacity: 0.8 }} />
-                <h2 className="panel-title" style={{ fontSize: '1.25rem' }}>
-                  Document Collections &amp; Libraries
-                </h2>
-                <p className="panel-subtitle" style={{ maxWidth: '480px', margin: '8px auto 20px' }}>
-                  Libraries provide client-side folder collections and tagged classification for private vault items.
-                  This feature is currently in design and will be available in an upcoming update.
-                </p>
-                <button
-                  type="button"
-                  className="btn btn-secondary btn-sm"
-                  onClick={() => setActiveSection('vault')}
-                >
-                  Return to Document Vault
-                </button>
-              </div>
+            {activeSection === 'libraries' && user && !vaultLocked && (
+              <LibrariesPanel
+                key={`libraries-${sessionEpoch}-${user.id}`}
+                externalSearchQuery={searchQuery}
+                collaboratorFilter={selectedCollaborator}
+                onClearCollaboratorFilter={() => setSelectedCollaborator(null)}
+              />
             )}
           </section>
 

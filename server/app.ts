@@ -10,6 +10,7 @@ import { authRouter } from './routes/auth.js';
 import { documentsRouter } from './routes/documents.js';
 import { sharingRouter } from './routes/sharing.js';
 import { recoveryRouter } from './routes/recovery.js';
+import { librariesRouter } from './routes/libraries.js';
 import { runMaintenance } from './retention.js';
 import { reportConfigProblems } from './configCheck.js';
 
@@ -76,6 +77,7 @@ export function createApp(): express.Express {
   app.use('/api/documents', documentsRouter);
   app.use('/api/sharing', sharingRouter);
   app.use('/api/recovery', recoveryRouter);
+  app.use('/api/libraries', librariesRouter);
 
   // Health check
   app.get('/api/health', (_req: Request, res: Response) => {

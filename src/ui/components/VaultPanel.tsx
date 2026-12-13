@@ -14,11 +14,13 @@ import {
   Copy,
   Check,
   RotateCcw,
+  Layers,
 } from 'lucide-react';
 import { api, VaultDocument, DeletedDocument, SharedDocumentItem, SharedByMeDocumentItem } from '../../services/api';
 import { formatFileSize } from '../components/common/FileDropzone';
 import { Banner } from '../components/common/Banner';
 import { ShareModal } from './ShareModal';
+import { AddToLibraryModal, LibraryTarget } from './AddToLibraryModal';
 import { KeySecurityPanel } from './KeySecurityPanel';
 import { VaultLockScreen } from './VaultLockScreen';
 import { useAuth } from '../context/AuthContext';
@@ -66,6 +68,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
   };
 
   const [sharingDoc, setSharingDoc] = useState<VaultDocument | null>(null);
+  const [libraryTarget, setLibraryTarget] = useState<LibraryTarget | null>(null);
   const [deletedDocs, setDeletedDocs] = useState<DeletedDocument[]>([]);
   /** Last document moved to Recently deleted, for the inline Undo. */
   const [justDeleted, setJustDeleted] = useState<{ id: string; name: string } | null>(null);
@@ -142,6 +145,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       setJustDeleted(null);
       setUnwrappedKeys({});
       setSharingDoc(null);
+      setLibraryTarget(null);
     } else {
       loadData();
     }
@@ -665,6 +669,15 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                           <button
                             type="button"
                             className="btn btn-secondary btn-sm"
+                            onClick={() => setLibraryTarget({ kind: 'own', documentId: doc.id, name: doc.name })}
+                            title="Add to library"
+                            aria-label={`Add ${doc.name} to a library`}
+                          >
+                            <Layers size={14} aria-hidden="true" />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-secondary btn-sm"
                             onClick={() => setSharingDoc(doc)}
                             title="Share with user"
                           >
@@ -804,6 +817,15 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                             <button
                               type="button"
                               className="btn btn-secondary btn-sm"
+                              onClick={() => setLibraryTarget({ kind: 'received', share: item })}
+                              title="Save a copy into a library"
+                              aria-label={`Add ${item.document_name} to a library`}
+                            >
+                              <Layers size={14} aria-hidden="true" />
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-secondary btn-sm"
                               onClick={() => handleRemoveIncomingShare(item)}
                               disabled={revokingShareId === item.share_id}
                               title="Remove from Shared with me and free the storage it uses"
@@ -867,6 +889,16 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                         ) : null}
                       </td>
                       <td style={{ padding: '12px', textAlign: 'right' }}>
+                        <div style={{ display: 'inline-flex', gap: '6px' }}>
+                        <button
+                          type="button"
+                          className="btn btn-secondary btn-sm"
+                          onClick={() => setLibraryTarget({ kind: 'sent', shareId: item.share_id, name: item.document_name, counterpart: item.recipient_username })}
+                          title="Add to library"
+                          aria-label={`Add ${item.document_name} to a library`}
+                        >
+                          <Layers size={14} aria-hidden="true" />
+                        </button>
                         {item.status === 'active' && (
                           <button
                             type="button"
@@ -879,6 +911,7 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
                             <span>{revokingShareId === item.share_id ? 'Revoking...' : 'Revoke'}</span>
                           </button>
                         )}
+                        </div>
                       </td>
                     </tr>
                   ))}
@@ -892,6 +925,16 @@ export const VaultPanel: React.FC<VaultPanelProps> = ({
       <div style={{ marginTop: '24px' }}>
         <KeySecurityPanel />
       </div>
+
+      {libraryTarget && (
+        <AddToLibraryModal
+          target={libraryTarget}
+          onClose={() => setLibraryTarget(null)}
+          onAdded={() => {
+            void loadData();
+          }}
+        />
+      )}
 
       {sharingDoc && (
         <ShareModal

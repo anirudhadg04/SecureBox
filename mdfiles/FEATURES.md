@@ -26,6 +26,7 @@ This document catalogs all **implemented features** in SecureBox today and the c
 ### D. Cross-Account Asymmetric Key Sharing
 - **ECDH P-256 + HKDF-SHA256 Key Wrapping:** Wraps document AES-256 keys to a specific recipient's NIST P-256 public key using ephemeral ECDH keypairs and context-bound HKDF (`doc:<id>:recipient:<userId>:v1`) (`src/core/crypto/sharingKeyUtils.ts`).
 - **Share & Revoke Workflows:** Document owners can share documents by recipient username, view outbound/inbound shares, and revoke active shares (`server/routes/sharing.ts`, `src/ui/components/ShareModal.tsx`).
+- **Libraries:** Per-user folders ("projects") for the files people exchange. Either side of a share can file it: the sender files their own document (a send-only upload moves into the vault), and the recipient files a copy stored in their own storage, with the key re-wrapped in the browser under their KEK, so it stays after the share expires. Libraries list the people their files were exchanged with (`server/routes/libraries.ts`, `src/ui/components/LibrariesPanel.tsx`, `src/ui/components/AddToLibraryModal.tsx`).
 - **Direct Key Transfer Modal:** Dedicated workflow for sending/receiving decryption keys (`src/ui/components/SendDecryptionKeyModal.tsx`).
 
 ### E. Authentication, Session Hardening & Vault Storage
